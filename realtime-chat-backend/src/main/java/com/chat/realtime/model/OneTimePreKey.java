@@ -6,6 +6,8 @@ import lombok.*;
 @Entity
 @Table(name = "one_time_pre_keys", indexes = {
     @Index(name = "idx_opk_user_consumed", columnList = "userId,consumed")
+}, uniqueConstraints = {
+    @UniqueConstraint(name = "uk_opk_user_key", columnNames = {"userId", "keyId"})
 })
 @Getter
 @Setter

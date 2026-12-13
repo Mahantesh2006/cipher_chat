@@ -4,6 +4,8 @@ import com.chat.realtime.config.JwtChannelInterceptor;
 import com.chat.realtime.model.ChatMessage;
 import com.chat.realtime.repository.ChatMessageRepository;
 import com.chat.realtime.repository.UserRepository;
+import com.chat.realtime.dto.ChatMessageDto;
+import com.chat.realtime.service.ChatMessageService;
 import com.chat.realtime.service.RedisMessagePublisher;
 import com.chat.realtime.service.UserStatusService;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -50,6 +52,9 @@ class SecurityAuthorizationTests {
 
     @Autowired
     private UserRepository userRepository;
+
+    @Autowired
+    private ChatMessageService chatMessageService;
 
     @MockitoBean
     private RedisMessagePublisher redisMessagePublisher;
@@ -183,5 +188,97 @@ class SecurityAuthorizationTests {
                 .andReturn();
         JsonNode j3 = objectMapper.readTree(res3.getResponse().getContentAsString());
         assertTrue(j3.get("oneTimePreKeyId").isNull());
+    }
+
+    private String bundleJson(String identity, int... keyIds) throws Exception {
+        java.util.List<java.util.Map<String, Object>> opks = new java.util.ArrayList<>();
+        for (int id : keyIds) {
+            opks.add(java.util.Map.of("keyId", id, "publicKey", identity + "-opk" + id));
+        }
+        return objectMapper.writeValueAsString(java.util.Map.of(
+                "identityKeyEd25519Pub", identity + "-ed", "identityKeyX25519Pub", identity + "-x",
+                "signedPreKeyId", 1, "signedPreKeyPub", identity + "-spk",
+                "signedPreKeySignature", "sig", "oneTimePreKeys", opks));
+    }
+
+    private void upload(AuthInfo user, String json) throws Exception {
+        mockMvc.perform(post("/api/keys/bundle").header("Authorization", "Bearer " + user.token())
+                .contentType(MediaType.APPLICATION_JSON).content(json)).andExpect(status().isOk());
+    }
+
+    private JsonNode fetchBundle(AuthInfo caller, AuthInfo target) throws Exception {
+        return objectMapper.readTree(mockMvc.perform(get("/api/keys/bundle/" + target.id())
+                        .header("Authorization", "Bearer " + caller.token()))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+    }
+
+    @Test
+    void reuploadingBundleNeverHandsOutAOneTimePreKeyTwice() throws Exception {
+        AuthInfo alice = registerUser("re_alice_" + System.nanoTime());
+        AuthInfo bob = registerUser("re_bob_" + System.nanoTime());
+
+        upload(bob, bundleJson("bob", 1, 2));
+        assertEquals(1, fetchBundle(alice, bob).get("oneTimePreKeyId").asInt());
+
+        upload(bob, bundleJson("bob", 1, 2, 3)); // app restarted, plus one replenished key
+        assertEquals(2, fetchBundle(alice, bob).get("oneTimePreKeyId").asInt());
+        assertEquals(3, fetchBundle(alice, bob).get("oneTimePreKeyId").asInt());
+        assertTrue(fetchBundle(alice, bob).get("oneTimePreKeyId").isNull());
+    }
+
+    @Test
+    void newIdentityDiscardsPreKeysOfTheOldInstall() throws Exception {
+        AuthInfo alice = registerUser("id_alice_" + System.nanoTime());
+        AuthInfo bob = registerUser("id_bob_" + System.nanoTime());
+
+        upload(bob, bundleJson("old", 1, 2));
+        upload(bob, bundleJson("new", 1));
+
+        JsonNode bundle = fetchBundle(alice, bob);
+        assertEquals("new-opk1", bundle.get("oneTimePreKeyPub").asText());
+        assertTrue(fetchBundle(alice, bob).get("oneTimePreKeyId").isNull());
+    }
+
+    @Test
+    void stompSendDirectlyToAnotherUsersTopicIsBlocked() throws Exception {
+        AuthInfo alice = registerUser("send_alice_" + System.nanoTime());
+        java.security.Principal eve = () -> "eve";
+
+        assertThrows(AccessDeniedException.class, () -> send(eve, "/topic/messages/" + alice.id()));
+        assertDoesNotThrow(() -> send(eve, "/app/chat"));
+    }
+
+    private void send(java.security.Principal user, String destination) {
+        StompHeaderAccessor accessor = StompHeaderAccessor.create(StompCommand.SEND);
+        accessor.setDestination(destination);
+        accessor.setUser(user);
+        jwtChannelInterceptor.preSend(
+                MessageBuilder.createMessage(new byte[0], accessor.getMessageHeaders()), (msg, timeout) -> true);
+    }
+
+    @Test
+    void senderIsAcknowledgedAndReceiptsNeverMoveBackwards() throws Exception {
+        AuthInfo alice = registerUser("ack_alice_" + System.nanoTime());
+        AuthInfo bob = registerUser("ack_bob_" + System.nanoTime());
+        String clientId = java.util.UUID.randomUUID().toString();
+        ChatMessageDto dto = ChatMessageDto.builder().senderId(alice.id()).recipientId(bob.id())
+                .content("{}").clientMessageId(clientId).build();
+
+        Long id = chatMessageService.processMessage(dto).getId();
+        // A resend after a lost acknowledgement must not create a second message
+        assertEquals(id, chatMessageService.processMessage(dto).getId());
+
+        chatMessageService.updateMessageStatus(id, ChatMessage.MessageStatus.READ, bob.id());
+        chatMessageService.updateMessageStatus(id, ChatMessage.MessageStatus.DELIVERED, bob.id());
+        assertEquals(ChatMessage.MessageStatus.READ, chatMessageRepository.findById(id).orElseThrow().getStatus());
+
+        org.mockito.ArgumentCaptor<ChatMessageDto> published = org.mockito.ArgumentCaptor.forClass(ChatMessageDto.class);
+        org.mockito.Mockito.verify(redisMessagePublisher, org.mockito.Mockito.atLeastOnce()).publish(published.capture());
+        java.util.List<ChatMessage.MessageStatus> toAlice = published.getAllValues().stream()
+                .filter(m -> alice.id().equals(m.getRecipientId()) && clientId.equals(m.getClientMessageId()))
+                .peek(m -> assertNull(m.getContent()))
+                .map(ChatMessageDto::getStatus).toList();
+        assertEquals(java.util.List.of(ChatMessage.MessageStatus.SENT, ChatMessage.MessageStatus.SENT,
+                ChatMessage.MessageStatus.READ), toAlice);
     }
 }

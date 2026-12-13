@@ -57,6 +57,10 @@ public class ChatMessageService {
         ChatMessageDto out = toDto(savedMessage);
 
         redisPublisher.publish(out);
+        // Acknowledge to the sender so it learns the server id and can clear its outbox.
+        if (savedMessage.getClientMessageId() != null) {
+            redisPublisher.publish(toReceipt(savedMessage));
+        }
         if (attackLabEventPublisher != null) {
             attackLabEventPublisher.publishObservedMessage(out);
         }
@@ -94,10 +98,18 @@ public class ChatMessageService {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Only the recipient can acknowledge a message");
         }
 
+        // Receipts can arrive out of order; never move READ back to DELIVERED.
+        if (newStatus == null || (message.getStatus() != null
+                && newStatus.ordinal() <= message.getStatus().ordinal())) {
+            return;
+        }
         message.setStatus(newStatus);
-        repository.save(message);
+        redisPublisher.publish(toReceipt(repository.save(message)));
+    }
 
-        ChatMessageDto receiptDto = ChatMessageDto.builder()
+    /** Content-free status update addressed to the message's original sender. */
+    private ChatMessageDto toReceipt(ChatMessage message) {
+        return ChatMessageDto.builder()
                 .id(message.getId())
                 .senderId(message.getRecipientId())
                 .recipientId(message.getSenderId())
@@ -106,7 +118,6 @@ public class ChatMessageService {
                 .clientMessageId(message.getClientMessageId())
                 .createdAt(message.getCreatedAt())
                 .build();
-        redisPublisher.publish(receiptDto);
     }
 
     public List<ChatMessageDto> getChatHistory(Long user1Id, Long user2Id) {

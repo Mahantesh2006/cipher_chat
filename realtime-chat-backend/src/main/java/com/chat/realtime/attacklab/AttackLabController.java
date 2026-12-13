@@ -84,7 +84,7 @@ public class AttackLabController {
                 "attack", "CIPHERTEXT_TAMPER",
                 "messageId", messageId,
                 "outcome", "Tampered ciphertext pushed to recipient.",
-                "whatStoppedIt", "AES-256-GCM authentication tag + AAD (senderId|recipientId|n|dhPub) fails verification on recipient; plaintext is never revealed.",
+                "whatStoppedIt", "If the recipient has not yet received this message, AES-256-GCM tag + AAD verification fails. If it was already received, the Double Ratchet rejects the reused counter first. Plaintext is never revealed.",
                 "whatStillLeaked", "Server still observes senderId=" + msg.getSenderId() + ", recipientId=" + msg.getRecipientId() + ", timestamp, and ciphertext length=" + original.length()
         ));
     }

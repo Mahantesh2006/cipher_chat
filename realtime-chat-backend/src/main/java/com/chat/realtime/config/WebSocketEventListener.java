@@ -15,6 +15,8 @@ import org.springframework.web.socket.messaging.SessionDisconnectEvent;
 
 import java.security.Principal;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 @Component
 @RequiredArgsConstructor
@@ -26,73 +28,58 @@ public class WebSocketEventListener {
     private final UserRepository userRepository;
     private final SimpMessagingTemplate messagingTemplate;
 
+    /**
+     * Open sessions per user on this node. After a network switch the new session often connects
+     * before the old one times out, and that late disconnect must not mark the user offline.
+     */
+    private final Map<String, Set<String>> sessionsByUser = new ConcurrentHashMap<>();
+
     @EventListener
     public void handleWebSocketConnectListener(SessionConnectEvent event) {
-        StompHeaderAccessor headerAccessor = StompHeaderAccessor.wrap(event.getMessage());
-        
-        // Priority 1: Use authenticated Principal set by JwtChannelInterceptor
-        Principal userPrincipal = headerAccessor.getUser();
-        String username = userPrincipal != null ? userPrincipal.getName() : null;
-
-        // Fallback: If principal is not set (e.g. legacy), check native header
-        if (username == null || username.isEmpty()) {
-            username = headerAccessor.getFirstNativeHeader("username");
+        StompHeaderAccessor accessor = StompHeaderAccessor.wrap(event.getMessage());
+        String username = resolveUsername(accessor);
+        if (username == null) {
+            return;
         }
-
-        if (username != null && !username.isEmpty()) {
-            if (headerAccessor.getSessionAttributes() != null) {
-                headerAccessor.getSessionAttributes().put("username", username);
-            }
-            log.info("User connected to WebSocket: {}", username);
-            userStatusService.setUserOnline(username);
-            userService.updateUserStatus(username, User.Status.ONLINE);
-            
-            // Broadcast status change to global channel
-            final String finalUsername = username;
-            userRepository.findByUsername(finalUsername).ifPresent(user -> {
-                messagingTemplate.convertAndSend("/topic/status", (Object) Map.of(
-                    "userId", user.getId(),
-                    "status", "ONLINE"
-                ));
-            });
-        }
+        sessionsByUser.computeIfAbsent(username, u -> ConcurrentHashMap.newKeySet())
+                .add(accessor.getSessionId());
+        userStatusService.setUserOnline(username);
+        updateAndBroadcast(username, User.Status.ONLINE);
     }
 
     @EventListener
     public void handleWebSocketDisconnectListener(SessionDisconnectEvent event) {
-        StompHeaderAccessor headerAccessor = StompHeaderAccessor.wrap(event.getMessage());
-        
-        String username = null;
-        if (headerAccessor.getSessionAttributes() != null) {
-            username = (String) headerAccessor.getSessionAttributes().get("username");
+        StompHeaderAccessor accessor = StompHeaderAccessor.wrap(event.getMessage());
+        String username = resolveUsername(accessor);
+        if (username == null) {
+            return;
         }
-        
-        if (username != null) {
-            log.info("User disconnected from WebSocket: {}", username);
-            userStatusService.setUserOffline(username);
-            userService.updateUserStatus(username, User.Status.OFFLINE);
-            
-            // Broadcast status change to global channel
-            userRepository.findByUsername(username).ifPresent(user -> {
+        Set<String> remaining = sessionsByUser.computeIfPresent(username, (u, sessions) -> {
+            sessions.remove(event.getSessionId());
+            return sessions.isEmpty() ? null : sessions;
+        });
+        if (remaining != null) {
+            return;
+        }
+        userStatusService.setUserOffline(username);
+        updateAndBroadcast(username, User.Status.OFFLINE);
+    }
+
+    /** Uses only the identity that JwtChannelInterceptor authenticated, never a client-supplied name. */
+    private String resolveUsername(StompHeaderAccessor accessor) {
+        Principal principal = accessor.getUser();
+        if (principal != null) {
+            return principal.getName();
+        }
+        Map<String, Object> attributes = accessor.getSessionAttributes();
+        return attributes != null ? (String) attributes.get("username") : null;
+    }
+
+    private void updateAndBroadcast(String username, User.Status status) {
+        userService.updateUserStatus(username, status);
+        userRepository.findByUsername(username).ifPresent(user ->
                 messagingTemplate.convertAndSend("/topic/status", (Object) Map.of(
-                    "userId", user.getId(),
-                    "status", "OFFLINE"
-                ));
-            });
-        } else {
-            Principal user = headerAccessor.getUser();
-            if (user != null) {
-                log.info("User disconnected from WebSocket (Principal): {}", user.getName());
-                userStatusService.setUserOffline(user.getName());
-                userService.updateUserStatus(user.getName(), User.Status.OFFLINE);
-                
-                userRepository.findByUsername(user.getName()).ifPresent(u -> {
-                    messagingTemplate.convertAndSend("/topic/status", (Object) Map.of(
-                        "userId", u.getId(),
-                        "status", "OFFLINE"
-                    ));
-                });
-            }
-        }
+                        "userId", user.getId(),
+                        "status", status.name())));
     }
 }

@@ -23,7 +23,7 @@ import java.util.Optional;
  * - CONNECT: validates JWT and binds Principal + userId to the WebSocket session.
  * - SUBSCRIBE: enforces that a user can only subscribe to their own /topic/messages/{userId},
  *   /topic/typing/{userId}, or /topic/status (and /topic/attack-lab/* only if authenticated).
- * - SEND: requires an authenticated Principal.
+ * - SEND: requires an authenticated Principal and an /app destination.
  */
 @Component
 @RequiredArgsConstructor
@@ -55,6 +55,13 @@ public class JwtChannelInterceptor implements ChannelInterceptor {
             if (accessor.getUser() == null) {
                 log.warn("STOMP SEND rejected: unauthenticated session");
                 throw new AccessDeniedException("Authentication required for STOMP SEND");
+            }
+            // Anything outside /app goes straight to the broker, which would let a client
+            // publish to another user's topic with a forged senderId.
+            String destination = accessor.getDestination();
+            if (destination == null || !destination.startsWith("/app/")) {
+                log.warn("STOMP SEND rejected: destination {}", destination);
+                throw new AccessDeniedException("Clients may only send to /app destinations");
             }
         }
 

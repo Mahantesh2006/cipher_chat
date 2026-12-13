@@ -1,7 +1,13 @@
+# Production stack on Render's free plans.
+# Every `plan` is explicit because Render picks a paid plan when it is omitted.
+# Free limits: PostgreSQL expires 30 days after creation, and only one free PostgreSQL and one
+# free Key Value instance are allowed per workspace. The Attack Lab therefore has its own file,
+# render.staging.yaml.
 services:
   - type: web
     name: cipherlab-chat-prod
     runtime: docker
+    plan: free
     rootDir: realtime-chat-backend
     dockerfilePath: ./Dockerfile
     healthCheckPath: /api/health
@@ -10,6 +16,7 @@ services:
         value: prod
       - key: JWT_SECRET
         generateValue: true
+      # postgresql:// URLs are converted to JDBC at startup (DatabaseUrls.java)
       - key: DATABASE_URL
         fromDatabase:
           name: cipherlab-prod-db
@@ -24,52 +31,27 @@ services:
           property: password
       - key: REDIS_URL
         fromService:
-          type: redis
+          type: keyvalue
           name: cipherlab-prod-redis
           property: connectionString
+      # Cloudflare R2. Render asks for these when the Blueprint is first created.
+      # If left blank, uploads go to local disk and are lost on every restart.
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: R2_ACCESS_KEY
+        sync: false
+      - key: R2_SECRET_KEY
+        sync: false
+      - key: R2_BUCKET
+        sync: false
 
-  - type: web
-    name: cipherlab-chat-staging
-    runtime: docker
-    rootDir: realtime-chat-backend
-    dockerfilePath: ./Dockerfile
-    healthCheckPath: /api/health
-    envVars:
-      - key: SPRING_PROFILES_ACTIVE
-        value: attack-lab
-      - key: JWT_SECRET
-        generateValue: true
-      - key: DATABASE_URL
-        fromDatabase:
-          name: cipherlab-staging-db
-          property: connectionString
-      - key: DATABASE_USERNAME
-        fromDatabase:
-          name: cipherlab-staging-db
-          property: user
-      - key: DATABASE_PASSWORD
-        fromDatabase:
-          name: cipherlab-staging-db
-          property: password
-      - key: REDIS_URL
-        fromService:
-          type: redis
-          name: cipherlab-staging-redis
-          property: connectionString
-
-  - type: redis
+  - type: keyvalue
     name: cipherlab-prod-redis
-    ipAllowList: []
-
-  - type: redis
-    name: cipherlab-staging-redis
+    plan: free
     ipAllowList: []
 
 databases:
   - name: cipherlab-prod-db
+    plan: free
     databaseName: chatdb
-    user: chatuser
-
-  - name: cipherlab-staging-db
-    databaseName: chatdb_staging
     user: chatuser

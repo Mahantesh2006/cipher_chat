@@ -1,0 +1,44 @@
+# Staging stack with the Live Attack Lab enabled. Use test accounts only.
+# Deploy from a second Render workspace: a workspace allows one free database.
+services:
+  - type: web
+    name: cipherlab-chat-staging
+    runtime: docker
+    plan: free
+    rootDir: realtime-chat-backend
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: SPRING_PROFILES_ACTIVE
+        value: attack-lab
+      - key: JWT_SECRET
+        generateValue: true
+      # postgresql:// URLs are converted to JDBC at startup (DatabaseUrls.java)
+      - key: DATABASE_URL
+        fromDatabase:
+          name: cipherlab-staging-db
+          property: connectionString
+      - key: DATABASE_USERNAME
+        fromDatabase:
+          name: cipherlab-staging-db
+          property: user
+      - key: DATABASE_PASSWORD
+        fromDatabase:
+          name: cipherlab-staging-db
+          property: password
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: cipherlab-staging-redis
+          property: connectionString
+
+  - type: keyvalue
+    name: cipherlab-staging-redis
+    plan: free
+    ipAllowList: []
+
+databases:
+  - name: cipherlab-staging-db
+    plan: free
+    databaseName: chatdb_staging
+    user: chatuser
