@@ -11,7 +11,6 @@ import androidx.recyclerview.widget.LinearLayoutManager;
 
 import com.example.chatapp.api.ApiClient;
 import com.example.chatapp.api.ApiService;
-import com.example.chatapp.api.CryptoManager;
 import com.example.chatapp.api.SessionManager;
 import com.example.chatapp.api.WebSocketManager;
 import com.example.chatapp.databinding.ActivityMainBinding;
@@ -23,7 +22,6 @@ import com.example.chatapp.ui.SearchUsersActivity;
 import com.example.chatapp.ui.UserAdapter;
 
 import java.util.List;
-import java.util.Map;
 
 import retrofit2.Call;
 import retrofit2.Callback;
@@ -34,7 +32,6 @@ public class MainActivity extends AppCompatActivity {
     private ActivityMainBinding binding;
     private ApiService apiService;
     private SessionManager sessionManager;
-    private CryptoManager cryptoManager;
     private UserAdapter userAdapter;
     private final WebSocketManager.StatusListener statusListener = (userId, status) -> {
         if (userAdapter != null) {
@@ -62,32 +59,16 @@ public class MainActivity extends AppCompatActivity {
         }
 
         apiService = ApiClient.getApiService(this);
-        cryptoManager = new CryptoManager(this);
 
-        publishKeyBundleIfNeeded();
         setupRecyclerView();
         WebSocketManager.getInstance().registerStatusListener(statusListener);
         WebSocketManager.getInstance().connect(this);
     }
 
-    private void publishKeyBundleIfNeeded() {
-        apiService.uploadKeyBundle(cryptoManager.buildKeyBundleUploadPayload())
-                .enqueue(new Callback<Map<String, String>>() {
-                    @Override
-                    public void onResponse(Call<Map<String, String>> call, Response<Map<String, String>> response) {
-                        // Key bundle published
-                    }
-
-                    @Override
-                    public void onFailure(Call<Map<String, String>> call, Throwable t) {
-                        // Will retry on next resume
-                    }
-                });
-    }
-
     @Override
     protected void onResume() {
         super.onResume();
+        if (isFinishing()) return; // not logged in
         fetchFriends();
         WebSocketManager.getInstance().connect(this);
     }
@@ -110,6 +91,9 @@ public class MainActivity extends AppCompatActivity {
             public void onResponse(Call<List<User>> call, Response<List<User>> response) {
                 if (response.isSuccessful() && response.body() != null) {
                     userAdapter.setUsers(response.body());
+                } else if (response.code() == 401) {
+                    Toast.makeText(MainActivity.this, "Session expired. Please log in again.", Toast.LENGTH_LONG).show();
+                    logout();
                 } else {
                     Toast.makeText(MainActivity.this, "Failed to load friends", Toast.LENGTH_SHORT).show();
                 }
@@ -126,6 +110,13 @@ public class MainActivity extends AppCompatActivity {
     protected void onDestroy() {
         super.onDestroy();
         WebSocketManager.getInstance().unregisterStatusListener(statusListener);
+    }
+
+    private void logout() {
+        WebSocketManager.getInstance().disconnect();
+        sessionManager.clearSession();
+        startActivity(new Intent(this, LoginActivity.class));
+        finish();
     }
 
     @Override
@@ -146,10 +137,7 @@ public class MainActivity extends AppCompatActivity {
                 startActivity(new Intent(this, FriendRequestsActivity.class));
                 return true;
             case 3:
-                WebSocketManager.getInstance().disconnect();
-                sessionManager.clearSession();
-                startActivity(new Intent(this, LoginActivity.class));
-                finish();
+                logout();
                 return true;
         }
         return super.onOptionsItemSelected(item);

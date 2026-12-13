@@ -28,6 +28,11 @@ public class KeystoreCryptoBox {
     private final SecretKey masterKey;
 
     public KeystoreCryptoBox() {
+        masterKey = loadOrCreateMasterKey();
+    }
+
+    /** Static lock: two threads must never both create the key, or data sealed by the first is lost. */
+    private static synchronized SecretKey loadOrCreateMasterKey() {
         try {
             KeyStore ks = KeyStore.getInstance(ANDROID_KEYSTORE);
             ks.load(null);
@@ -40,10 +45,9 @@ public class KeystoreCryptoBox {
                         .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                         .setKeySize(256)
                         .build());
-                masterKey = kg.generateKey();
-            } else {
-                masterKey = ((KeyStore.SecretKeyEntry) ks.getEntry(KEY_ALIAS, null)).getSecretKey();
+                return kg.generateKey();
             }
+            return ((KeyStore.SecretKeyEntry) ks.getEntry(KEY_ALIAS, null)).getSecretKey();
         } catch (Exception e) {
             throw new IllegalStateException("Failed to initialize Android Keystore master key", e);
         }

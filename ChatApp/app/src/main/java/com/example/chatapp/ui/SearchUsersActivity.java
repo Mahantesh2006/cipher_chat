@@ -44,7 +44,7 @@ public class SearchUsersActivity extends AppCompatActivity {
 
         sessionManager = new SessionManager(this);
         apiService = ApiClient.getApiService(this);
-        cryptoManager = new CryptoManager(this);
+        cryptoManager = CryptoManager.getInstance(this);
 
         setupRecyclerView();
 

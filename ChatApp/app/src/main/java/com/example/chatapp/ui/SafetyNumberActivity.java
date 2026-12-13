@@ -48,7 +48,7 @@ public class SafetyNumberActivity extends AppCompatActivity {
         binding.toolbar.setNavigationOnClickListener(v -> finish());
 
         sessionManager = new SessionManager(this);
-        cryptoManager = new CryptoManager(this);
+        cryptoManager = CryptoManager.getInstance(this);
 
         selfId = Long.parseLong(sessionManager.getUserId());
         peerId = Long.parseLong(getIntent().getStringExtra("PEER_ID"));

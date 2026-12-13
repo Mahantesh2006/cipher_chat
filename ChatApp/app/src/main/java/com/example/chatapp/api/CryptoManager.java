@@ -7,6 +7,7 @@ import android.util.Log;
 import com.example.chatapp.crypto.KeystoreCryptoBox;
 import com.example.chatapp.crypto.RatchetEngine;
 import com.example.chatapp.crypto.RatchetModels.*;
+import com.example.chatapp.crypto.SessionCipher;
 import com.example.chatapp.crypto.SignalProtocolPrimitives;
 import com.example.chatapp.crypto.SignalProtocolPrimitives.KeyPairBytes;
 import com.example.chatapp.storage.LocalMessageStore;
@@ -15,6 +16,7 @@ import com.google.gson.reflect.TypeToken;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
@@ -24,6 +26,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import retrofit2.Response;
+
 /**
  * Manages CipherLab Chat's Signal-inspired end-to-end encryption:
  * - Ed25519 identity signing keys + X25519 identity agreement keys
@@ -32,15 +36,29 @@ import java.util.Map;
  * - Tink AesGcmHkdfStreaming for chunked file encryption
  * - All private keys, ratchet states, and local chat history encrypted at rest
  *   using an Android Keystore AES-256-GCM master key.
+ *
+ * There is one shared instance per logged-in account. Ratchet state is read, advanced and written
+ * back under this object's lock, so a second instance would corrupt sessions.
  */
 public class CryptoManager implements RatchetEngine.PreKeyLookup {
     private static final String TAG = "CryptoManager";
-    private static final String PREF_NAME = "CipherLabCryptoPrefs";
+    private static final String PREF_PREFIX = "CipherLabCryptoPrefs_";
     private static final String KEY_IDENTITY = "enc_identity_keys";
     private static final String KEY_SIGNED_PREKEY = "enc_signed_prekey";
     private static final String KEY_ONE_TIME_PREKEYS = "enc_one_time_prekeys";
     private static final String KEY_NEXT_OPK_ID = "next_opk_id";
 
+    private static final int MIN_SERVER_PREKEYS = 10;
+    private static final int PREKEY_BATCH = 20;
+
+    private static CryptoManager instance;
+
+    /** Thrown when sending is blocked until the user accepts a contact's new identity key. */
+    public static class KeyChangedException extends SecurityException {
+        public KeyChangedException() { super("Contact's security key changed"); }
+    }
+
+    private final String userId;
     private final SharedPreferences prefs;
     private final KeystoreCryptoBox cryptoBox;
     private final LocalMessageStore messageStore;
@@ -50,11 +68,24 @@ public class CryptoManager implements RatchetEngine.PreKeyLookup {
     private SignedPreKeyPair signedPreKey;
     private Map<Long, OneTimePreKeyPair> oneTimePreKeys;
 
-    public CryptoManager(Context context) {
+    /** Returns the instance for the logged-in account. */
+    public static synchronized CryptoManager getInstance(Context context) {
+        String userId = new SessionManager(context).getUserId();
+        if (userId == null) {
+            throw new IllegalStateException("Not logged in");
+        }
+        if (instance == null || !instance.userId.equals(userId)) {
+            instance = new CryptoManager(context, userId);
+        }
+        return instance;
+    }
+
+    private CryptoManager(Context context, String userId) {
         Context appCtx = context.getApplicationContext();
-        this.prefs = appCtx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+        this.userId = userId;
+        this.prefs = appCtx.getSharedPreferences(PREF_PREFIX + userId, Context.MODE_PRIVATE);
         this.cryptoBox = new KeystoreCryptoBox();
-        this.messageStore = new LocalMessageStore(appCtx, cryptoBox);
+        this.messageStore = new LocalMessageStore(appCtx, cryptoBox, userId);
         loadOrGenerateKeys();
     }
 
@@ -103,7 +134,7 @@ public class CryptoManager implements RatchetEngine.PreKeyLookup {
             signedPreKey.signatureB64 = SignalProtocolPrimitives.b64(sig);
 
             oneTimePreKeys = new HashMap<>();
-            List<OneTimePreKeyPair> batch = generateOneTimePreKeysInternal(20);
+            List<OneTimePreKeyPair> batch = generateOneTimePreKeysInternal(PREKEY_BATCH);
             for (OneTimePreKeyPair p : batch) {
                 oneTimePreKeys.put(p.keyId, p);
             }
@@ -146,7 +177,7 @@ public class CryptoManager implements RatchetEngine.PreKeyLookup {
         return identityKeys;
     }
 
-    public synchronized Map<String, Object> buildKeyBundleUploadPayload() {
+    private synchronized Map<String, Object> buildKeyBundleUploadPayload() {
         Map<String, Object> payload = new HashMap<>();
         payload.put("identityKeyEd25519Pub", identityKeys.ed25519PubB64);
         payload.put("identityKeyX25519Pub", identityKeys.x25519PubB64);
@@ -165,74 +196,79 @@ public class CryptoManager implements RatchetEngine.PreKeyLookup {
         return payload;
     }
 
-    public synchronized List<Map<String, Object>> generateReplenishPreKeys(int count) throws Exception {
-        List<OneTimePreKeyPair> batch = generateOneTimePreKeysInternal(count);
-        List<Map<String, Object>> out = new ArrayList<>(count);
-        for (OneTimePreKeyPair p : batch) {
+    /** Uploads public keys and tops up one-time prekeys when the server is running low. Blocking. */
+    public void publishKeys(ApiService api) throws Exception {
+        requireSuccess(api.uploadKeyBundle(buildKeyBundleUploadPayload()).execute());
+        Response<Map<String, Long>> count = api.getPreKeyCount().execute();
+        requireSuccess(count);
+        Long remaining = count.body() != null ? count.body().get("remaining") : null;
+        if (remaining != null && remaining < MIN_SERVER_PREKEYS) {
+            addOneTimePreKeys();
+            requireSuccess(api.uploadKeyBundle(buildKeyBundleUploadPayload()).execute());
+        }
+    }
+
+    private synchronized void addOneTimePreKeys() throws Exception {
+        for (OneTimePreKeyPair p : generateOneTimePreKeysInternal(PREKEY_BATCH)) {
             oneTimePreKeys.put(p.keyId, p);
-            Map<String, Object> item = new HashMap<>();
-            item.put("keyId", p.keyId);
-            item.put("publicKey", p.pubB64);
-            out.add(item);
         }
         persistKeys();
-        return out;
+    }
+
+    private static void requireSuccess(Response<?> response) throws IOException {
+        if (!response.isSuccessful()) {
+            throw new IOException("Key upload failed: HTTP " + response.code());
+        }
     }
 
     public synchronized boolean hasSession(long peerId) {
-        return messageStore.loadRatchetState(peerId) != null;
+        SessionRecord record = messageStore.loadSessions(peerId);
+        return record != null && record.current != null;
     }
 
     public synchronized void initSessionWithBundle(RemoteKeyBundle bundle) throws Exception {
-        if (!RatchetEngine.verifySignedPreKey(bundle)) {
-            throw new RatchetEngine.KeyVerificationException(
-                    "Signed Prekey signature invalid — possible key swap!");
-        }
+        RatchetState state = RatchetEngine.initAliceSession(identityKeys, bundle);
         messageStore.checkAndPinPeerKey(
                 bundle.userId, bundle.identityKeyEd25519Pub, bundle.identityKeyX25519Pub);
-        RatchetState state = RatchetEngine.initAliceSession(identityKeys, bundle);
-        messageStore.saveRatchetState(bundle.userId, state);
+        messageStore.saveSessions(bundle.userId,
+                SessionCipher.withInitiatedSession(messageStore.loadSessions(bundle.userId), state));
+    }
+
+    /** Blocks sending to a contact whose key changed until the user has accepted the new key. */
+    public void requireTrustedKey(long peerId) {
+        LocalMessageStore.PeerKeyRecord peer = messageStore.getPeerKey(peerId);
+        if (peer != null && peer.keyChangedWarning) {
+            throw new KeyChangedException();
+        }
     }
 
     public synchronized String encryptForPeer(long selfId, long peerId, String plaintext) throws Exception {
-        RatchetState state = messageStore.loadRatchetState(peerId);
-        if (state == null) {
+        requireTrustedKey(peerId);
+        SessionRecord record = messageStore.loadSessions(peerId);
+        if (record == null || record.current == null) {
             throw new IllegalStateException("No Double Ratchet session for peer " + peerId);
         }
         RatchetEnvelope envelope = RatchetEngine.encrypt(
-                state, selfId, peerId, plaintext.getBytes(StandardCharsets.UTF_8));
-        messageStore.saveRatchetState(peerId, state);
+                record.current, selfId, peerId, plaintext.getBytes(StandardCharsets.UTF_8));
+        messageStore.saveSessions(peerId, record);
         return gson.toJson(envelope);
     }
 
     public synchronized String decryptFromPeer(long selfId, long peerId, String envelopeJson) throws Exception {
         RatchetEnvelope envelope = gson.fromJson(envelopeJson, RatchetEnvelope.class);
-        if (envelope == null || envelope.header == null) {
-            throw new GeneralSecurityException("Invalid encrypted envelope");
-        }
+        SessionCipher.DecryptResult result = SessionCipher.decrypt(
+                messageStore.loadSessions(peerId), identityKeys, signedPreKey, this, selfId, peerId, envelope);
 
-        RatchetState state = messageStore.loadRatchetState(peerId);
-        if (state == null) {
-            if (envelope.header.x3dh == null) {
-                throw new IllegalStateException("Missing X3DH header for new session");
-            }
-            X3dhHeader x3dh = envelope.header.x3dh;
-            messageStore.checkAndPinPeerKey(
-                    peerId, x3dh.senderIdentityEd25519Pub, x3dh.senderIdentityX25519Pub);
-            state = RatchetEngine.initBobSession(identityKeys, signedPreKey, this, peerId, x3dh);
-        } else if (envelope.header.x3dh != null) {
-            X3dhHeader x3dh = envelope.header.x3dh;
-            if (!x3dh.senderIdentityEd25519Pub.equals(state.peerIdentityEd25519PubB64)) {
-                // Peer re-installed or rotated identity key: flag key-change warning & re-initialize
-                messageStore.checkAndPinPeerKey(
-                        peerId, x3dh.senderIdentityEd25519Pub, x3dh.senderIdentityX25519Pub);
-                state = RatchetEngine.initBobSession(identityKeys, signedPreKey, this, peerId, x3dh);
-            }
+        // The message is authentic from here on. Pin first, so a new key is never used unflagged.
+        RatchetState session = result.record.current;
+        messageStore.checkAndPinPeerKey(
+                peerId, session.peerIdentityEd25519PubB64, session.peerIdentityX25519PubB64);
+        messageStore.saveSessions(peerId, result.record);
+        if (result.usedOneTimePreKeyId != null) {
+            oneTimePreKeys.remove(result.usedOneTimePreKeyId);
+            persistKeys();
         }
-
-        byte[] pt = RatchetEngine.decrypt(state, peerId, selfId, envelope);
-        messageStore.saveRatchetState(peerId, state);
-        return new String(pt, StandardCharsets.UTF_8);
+        return new String(result.plaintext, StandardCharsets.UTF_8);
     }
 
     public String computeSafetyNumber(long selfId, long peerId) throws GeneralSecurityException {
@@ -259,15 +295,9 @@ public class CryptoManager implements RatchetEngine.PreKeyLookup {
     }
 
     @Override
-    public synchronized byte[] consumeOneTimePreKeyPrivate(long oneTimePreKeyId) {
-        OneTimePreKeyPair pair = oneTimePreKeys.remove(oneTimePreKeyId);
-        if (pair == null) return null;
-        try {
-            persistKeys();
-        } catch (Exception e) {
-            Log.e(TAG, "Failed persisting consumed prekey", e);
-        }
-        return SignalProtocolPrimitives.unb64(pair.privB64);
+    public synchronized byte[] getOneTimePreKeyPrivate(long oneTimePreKeyId) {
+        OneTimePreKeyPair pair = oneTimePreKeys.get(oneTimePreKeyId);
+        return pair != null ? SignalProtocolPrimitives.unb64(pair.privB64) : null;
     }
 
     public byte[] generateFileKey() {

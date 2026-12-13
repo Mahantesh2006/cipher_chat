@@ -3,6 +3,7 @@ package com.example.chatapp.api;
 import android.util.Log;
 
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -18,7 +19,8 @@ public class StompClient extends WebSocketListener {
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .build();
 
-    private WebSocket webSocket;
+    private volatile WebSocket webSocket;
+    private final AtomicBoolean finished = new AtomicBoolean(false);
     private final String url;
     private final String token;
     private final StompListener listener;
@@ -43,7 +45,9 @@ public class StompClient extends WebSocketListener {
         webSocket = SHARED_CLIENT.newWebSocket(request, this);
     }
 
+    /** Closes on the user's request. The listener is not notified. */
     public void disconnect() {
+        finished.set(true);
         if (webSocket != null) {
             webSocket.close(1000, "User disconnected");
             webSocket = null;
@@ -83,7 +87,7 @@ public class StompClient extends WebSocketListener {
     @Override
     public void onMessage(WebSocket webSocket, String text) {
         if (text.startsWith("CONNECTED")) {
-            if (listener != null) listener.onConnected();
+            if (!finished.get()) listener.onConnected();
         } else if (text.startsWith("MESSAGE")) {
             String[] parts = text.split("\n\n", 2);
             if (parts.length >= 2) {
@@ -97,7 +101,7 @@ public class StompClient extends WebSocketListener {
                         break;
                     }
                 }
-                if (listener != null) {
+                if (!finished.get()) {
                     listener.onMessageReceived(destination, body);
                 }
             }
@@ -106,14 +110,25 @@ public class StompClient extends WebSocketListener {
         }
     }
 
+    /** OkHttp only completes a server-initiated close once the client closes its side too. */
+    @Override
+    public void onClosing(WebSocket webSocket, int code, String reason) {
+        webSocket.close(1000, null);
+        notifyClosed();
+    }
+
     @Override
     public void onClosed(WebSocket webSocket, int code, String reason) {
-        if (listener != null) listener.onClosed();
+        notifyClosed();
+    }
+
+    private void notifyClosed() {
+        if (finished.compareAndSet(false, true)) listener.onClosed();
     }
 
     @Override
     public void onFailure(WebSocket webSocket, Throwable t, Response response) {
         Log.w(TAG, "WebSocket failure: " + (t != null ? t.getClass().getSimpleName() : "unknown"));
-        if (listener != null) listener.onClosed();
+        notifyClosed();
     }
 }

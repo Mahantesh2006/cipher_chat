@@ -32,7 +32,8 @@ public final class RatchetEngine {
 
     public interface PreKeyLookup {
         byte[] getSignedPreKeyPrivate(long signedPreKeyId);
-        byte[] consumeOneTimePreKeyPrivate(long oneTimePreKeyId);
+        /** Must not delete the key: it is only spent once the first message has authenticated. */
+        byte[] getOneTimePreKeyPrivate(long oneTimePreKeyId);
     }
 
     private RatchetEngine() {}
@@ -131,7 +132,7 @@ public final class RatchetEngine {
         byte[] dh3 = SignalProtocolPrimitives.dh(spkBPriv, ekAPub);
         byte[] dh4 = null;
         if (x3dh.recipientOneTimePreKeyId != null) {
-            byte[] opkBPriv = preKeyLookup.consumeOneTimePreKeyPrivate(x3dh.recipientOneTimePreKeyId);
+            byte[] opkBPriv = preKeyLookup.getOneTimePreKeyPrivate(x3dh.recipientOneTimePreKeyId);
             if (opkBPriv == null) {
                 throw new KeyVerificationException("One-time prekey missing or already consumed");
             }
@@ -145,6 +146,7 @@ public final class RatchetEngine {
         state.peerUserId = aliceUserId;
         state.peerIdentityEd25519PubB64 = x3dh.senderIdentityEd25519Pub;
         state.peerIdentityX25519PubB64 = x3dh.senderIdentityX25519Pub;
+        state.peerBaseKeyB64 = x3dh.senderEphemeralPub;
         state.rootKeyB64 = SignalProtocolPrimitives.b64(sk);
         state.sendChainKeyB64 = null;
         state.recvChainKeyB64 = null;

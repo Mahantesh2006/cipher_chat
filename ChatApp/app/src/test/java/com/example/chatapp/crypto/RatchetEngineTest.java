@@ -55,7 +55,7 @@ public class RatchetEngineTest {
                     return signedPreKeyId == spk.keyId ? SignalProtocolPrimitives.unb64(spk.privB64) : null;
                 }
                 @Override
-                public byte[] consumeOneTimePreKeyPrivate(long oneTimePreKeyId) {
+                public byte[] getOneTimePreKeyPrivate(long oneTimePreKeyId) {
                     if (!opkUsed && oneTimePreKeyId == opk.keyId) {
                         opkUsed = true;
                         return SignalProtocolPrimitives.unb64(opk.privB64);

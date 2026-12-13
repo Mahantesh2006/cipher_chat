@@ -33,10 +33,10 @@ public class LoginActivity extends AppCompatActivity {
         sessionManager = new SessionManager(this);
         apiService = ApiClient.getApiService(this);
 
-        // No JWT — check if user is already logged in via saved userId
-        if (sessionManager.getUserId() != null) {
+        if (sessionManager.getUserId() != null && sessionManager.fetchAuthToken() != null) {
             startActivity(new Intent(this, MainActivity.class));
             finish();
+            return;
         }
 
         binding.btnLogin.setOnClickListener(v -> loginUser());

@@ -2,6 +2,8 @@ package com.example.chatapp.api;
 
 import android.content.Context;
 
+import com.example.chatapp.BuildConfig;
+
 import java.util.concurrent.TimeUnit;
 
 import okhttp3.OkHttpClient;
@@ -10,8 +12,8 @@ import retrofit2.Retrofit;
 import retrofit2.converter.gson.GsonConverterFactory;
 
 public class ApiClient {
-    // Updated to the computer's Wi-Fi IP for physical device debugging
-    public static final String BASE_URL = "https://chatappusingsbv2.onrender.com";
+    /** Set with chatapp.baseUrl in gradle.properties, or -Pchatapp.baseUrl=... */
+    public static final String BASE_URL = BuildConfig.BASE_URL;
     private static Retrofit retrofit = null;
 
     public static ApiService getApiService(Context context) {

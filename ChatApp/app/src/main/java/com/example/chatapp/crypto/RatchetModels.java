@@ -1,7 +1,9 @@
 package com.example.chatapp.crypto;
 
-import java.util.HashMap;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -78,8 +80,18 @@ public final class RatchetModels {
         public int nr;
         public int pn;
         public X3dhHeader pendingX3dhHeader;
-        public Map<String, String> skippedMessageKeys = new HashMap<>();
+        /** Peer's X3DH ephemeral key if the peer started this session, otherwise null. */
+        public String peerBaseKeyB64;
+        /** Insertion-ordered so the oldest key is evicted first. */
+        public Map<String, String> skippedMessageKeys = new LinkedHashMap<>();
         public Set<String> seenRemoteDhPubs = new LinkedHashSet<>();
+    }
+
+    /** All sessions with one peer. See {@link SessionCipher}. */
+    public static class SessionRecord {
+        public RatchetState current;
+        public List<RatchetState> previous = new ArrayList<>();
+        public Set<String> seenBaseKeys = new LinkedHashSet<>();
     }
 
     public static class FilePayload {

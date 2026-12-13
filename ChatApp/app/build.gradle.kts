@@ -13,6 +13,9 @@ android {
         versionCode = 1
         versionName = "1.0"
 
+        val baseUrl = (project.property("chatapp.baseUrl") as String).trimEnd('/')
+        buildConfigField("String", "BASE_URL", "\"$baseUrl\"")
+
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -32,7 +35,7 @@ android {
 
     buildFeatures {
         viewBinding = true
-
+        buildConfig = true
     }
 }
 

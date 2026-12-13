@@ -47,6 +47,39 @@ public class ChatAdapter extends RecyclerView.Adapter<ChatAdapter.ChatViewHolder
         notifyItemInserted(this.messages.size() - 1);
     }
 
+    /** Applies a status change to one of our own messages. Status only moves forward. */
+    public void applyReceipt(ChatMessage receipt) {
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            ChatMessage m = messages.get(i);
+            if (receipt.getClientMessageId() != null
+                    && receipt.getClientMessageId().equals(m.getClientMessageId())) {
+                m.setId(receipt.getId());
+                if (rank(receipt.getStatus()) > rank(m.getStatus())) {
+                    m.setStatus(receipt.getStatus());
+                    notifyItemChanged(i);
+                }
+                return;
+            }
+        }
+    }
+
+    private static int rank(String status) {
+        if ("READ".equals(status)) return 3;
+        if ("DELIVERED".equals(status)) return 2;
+        if ("SENT".equals(status)) return 1;
+        return 0;
+    }
+
+    private static String statusLabel(ChatMessage message) {
+        if (message.isUploadFailed() || "FAILED".equals(message.getStatus())) return "Not sent";
+        switch (rank(message.getStatus())) {
+            case 3: return "Read";
+            case 2: return "Delivered";
+            case 1: return "Sent";
+            default: return "Sending\u2026";
+        }
+    }
+
     public void updateMessage(ChatMessage message) {
         for (int i = 0; i < messages.size(); i++) {
             ChatMessage existing = messages.get(i);
@@ -112,10 +145,10 @@ public class ChatAdapter extends RecyclerView.Adapter<ChatAdapter.ChatViewHolder
         }
 
         public void bind(ChatMessage message) {
-            tvTime.setText(message.getCreatedAt() != null ? message.getCreatedAt() : "");
-
             boolean isSentByMe = message.getSenderId() != null &&
                     message.getSenderId().equals(Long.parseLong(currentUserId));
+            String time = message.getCreatedAt() != null ? message.getCreatedAt() : "";
+            tvTime.setText(isSentByMe ? time + " \u00b7 " + statusLabel(message) : time);
             
             // Align bubble left or right
             RelativeLayout.LayoutParams params = (RelativeLayout.LayoutParams) llMessageContainer.getLayoutParams();
@@ -131,7 +164,7 @@ public class ChatAdapter extends RecyclerView.Adapter<ChatAdapter.ChatViewHolder
             llMessageContainer.setLayoutParams(params);
 
             // Handle IMAGE messages
-            if (message.isImage()) {
+            if (message.isImage() && !message.isDecryptFailed()) {
                 flImageContainer.setVisibility(View.VISIBLE);
                 llFileContainer.setVisibility(View.GONE);
 
@@ -156,16 +189,11 @@ public class ChatAdapter extends RecyclerView.Adapter<ChatAdapter.ChatViewHolder
                     }
                 });
 
-                if (message.getContent() != null && !message.getContent().isEmpty() &&
-                    !"[Image]".equalsIgnoreCase(message.getContent())) {
-                    tvMessageContent.setVisibility(View.VISIBLE);
-                    tvMessageContent.setText(message.getContent());
-                } else {
-                    tvMessageContent.setVisibility(View.GONE);
-                }
+                // The content is the decrypted FilePayload, which includes the file key
+                tvMessageContent.setVisibility(View.GONE);
             }
             // Handle FILE messages
-            else if (message.isFile()) {
+            else if (message.isFile() && !message.isDecryptFailed()) {
                 flImageContainer.setVisibility(View.GONE);
                 llFileContainer.setVisibility(View.VISIBLE);
                 tvMessageContent.setVisibility(View.GONE);

@@ -5,22 +5,26 @@ import android.content.Context;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
+import android.util.Log;
 
 import com.example.chatapp.crypto.KeystoreCryptoBox;
-import com.example.chatapp.crypto.RatchetModels.RatchetState;
+import com.example.chatapp.crypto.RatchetModels.SessionRecord;
 import com.example.chatapp.models.ChatMessage;
 import com.google.gson.Gson;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Local encrypted SQLite store for decrypted chat history, Double Ratchet session state,
- * and TOFU peer identity key pinning. Every sensitive field is encrypted with Android Keystore.
+ * the outbox, and TOFU peer identity key pinning. Every sensitive field is encrypted with Android
+ * Keystore. Each account has its own database file, so users sharing a phone never see each
+ * other's messages or sessions.
  */
 public class LocalMessageStore extends SQLiteOpenHelper {
 
-    private static final String DB_NAME = "cipherlab_local.db";
     private static final int DB_VERSION = 1;
 
     private final KeystoreCryptoBox cryptoBox;
@@ -34,8 +38,8 @@ public class LocalMessageStore extends SQLiteOpenHelper {
         public boolean keyChangedWarning;
     }
 
-    public LocalMessageStore(Context context, KeystoreCryptoBox cryptoBox) {
-        super(context.getApplicationContext(), DB_NAME, null, DB_VERSION);
+    public LocalMessageStore(Context context, KeystoreCryptoBox cryptoBox, String userId) {
+        super(context.getApplicationContext(), "cipherlab_local_" + userId + ".db", null, DB_VERSION);
         this.cryptoBox = cryptoBox;
     }
 
@@ -71,6 +75,12 @@ public class LocalMessageStore extends SQLiteOpenHelper {
                 "verified INTEGER NOT NULL DEFAULT 0, " +
                 "key_changed_warning INTEGER NOT NULL DEFAULT 0)");
 
+        // Encrypted envelopes the server has not acknowledged yet
+        db.execSQL("CREATE TABLE outbox (" +
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+                "client_message_id TEXT NOT NULL UNIQUE, " +
+                "body TEXT NOT NULL)");
+
         db.execSQL("CREATE TABLE sync_meta (" +
                 "meta_key TEXT PRIMARY KEY, " +
                 "meta_value TEXT NOT NULL)");
@@ -81,6 +91,7 @@ public class LocalMessageStore extends SQLiteOpenHelper {
         db.execSQL("DROP TABLE IF EXISTS messages");
         db.execSQL("DROP TABLE IF EXISTS ratchet_sessions");
         db.execSQL("DROP TABLE IF EXISTS peer_keys");
+        db.execSQL("DROP TABLE IF EXISTS outbox");
         db.execSQL("DROP TABLE IF EXISTS sync_meta");
         onCreate(db);
     }
@@ -116,20 +127,31 @@ public class LocalMessageStore extends SQLiteOpenHelper {
         }
     }
 
-    public synchronized void updateStatusByServerId(long serverId, String status) {
-        SQLiteDatabase db = getWritableDatabase();
-        ContentValues cv = new ContentValues();
-        cv.put("status", status);
-        db.update("messages", cv, "server_id = ?", new String[]{String.valueOf(serverId)});
-    }
-
-    public synchronized void updateServerMetadataByClientId(String clientMessageId, Long serverId, String status) {
+    /** Records the server id and status of a message. Status only moves forward. */
+    public synchronized void applyReceipt(String clientMessageId, Long serverId, String status) {
         if (clientMessageId == null) return;
         SQLiteDatabase db = getWritableDatabase();
+        String[] where = {clientMessageId};
+        if (serverId != null) {
+            ContentValues cv = new ContentValues();
+            cv.put("server_id", serverId);
+            db.update("messages", cv, "client_message_id = ?", where);
+        }
+        if (status != null) {
+            String keep = "READ".equals(status) ? ""
+                    : "DELIVERED".equals(status) ? " AND status <> 'READ'"
+                    : " AND status NOT IN ('DELIVERED', 'READ')";
+            ContentValues cv = new ContentValues();
+            cv.put("status", status);
+            db.update("messages", cv, "client_message_id = ?" + keep, where);
+        }
+    }
+
+    public synchronized void updateLocalFilePath(String clientMessageId, String path) throws Exception {
+        if (clientMessageId == null) return;
         ContentValues cv = new ContentValues();
-        if (serverId != null) cv.put("server_id", serverId);
-        if (status != null) cv.put("status", status);
-        db.update("messages", cv, "client_message_id = ?", new String[]{clientMessageId});
+        cv.put("enc_local_file_path", cryptoBox.encryptString(path));
+        getWritableDatabase().update("messages", cv, "client_message_id = ?", new String[]{clientMessageId});
     }
 
     public synchronized List<ChatMessage> getMessagesForPeer(long peerId) {
@@ -169,30 +191,25 @@ public class LocalMessageStore extends SQLiteOpenHelper {
         return list;
     }
 
-    public synchronized void saveRatchetState(long peerId, RatchetState state) throws Exception {
-        SQLiteDatabase db = getWritableDatabase();
-        String enc = cryptoBox.encryptString(gson.toJson(state));
+    public synchronized void saveSessions(long peerId, SessionRecord record) throws Exception {
         ContentValues cv = new ContentValues();
         cv.put("peer_id", peerId);
-        cv.put("enc_state", enc);
-        db.insertWithOnConflict("ratchet_sessions", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+        cv.put("enc_state", cryptoBox.encryptString(gson.toJson(record)));
+        getWritableDatabase().insertWithOnConflict(
+                "ratchet_sessions", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
     }
 
-    public synchronized RatchetState loadRatchetState(long peerId) {
-        SQLiteDatabase db = getReadableDatabase();
-        try (Cursor c = db.rawQuery(
+    public synchronized SessionRecord loadSessions(long peerId) {
+        try (Cursor c = getReadableDatabase().rawQuery(
                 "SELECT enc_state FROM ratchet_sessions WHERE peer_id = ?",
                 new String[]{String.valueOf(peerId)})) {
             if (c.moveToFirst()) {
-                String json = cryptoBox.decryptString(c.getString(0));
-                return gson.fromJson(json, RatchetState.class);
+                return gson.fromJson(cryptoBox.decryptString(c.getString(0)), SessionRecord.class);
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            Log.e("LocalMessageStore", "Unreadable session state", e);
+        }
         return null;
-    }
-
-    public synchronized void deleteRatchetState(long peerId) {
-        getWritableDatabase().delete("ratchet_sessions", "peer_id = ?", new String[]{String.valueOf(peerId)});
     }
 
     /**
@@ -253,6 +270,36 @@ public class LocalMessageStore extends SQLiteOpenHelper {
         getWritableDatabase().update("peer_keys", cv, "peer_id = ?", new String[]{String.valueOf(peerId)});
     }
 
+    /** Clears the warning without marking the contact as verified. */
+    public synchronized void acceptChangedKey(long peerId) {
+        ContentValues cv = new ContentValues();
+        cv.put("key_changed_warning", 0);
+        getWritableDatabase().update("peer_keys", cv, "peer_id = ?", new String[]{String.valueOf(peerId)});
+    }
+
+    public synchronized void addToOutbox(String clientMessageId, String body) {
+        ContentValues cv = new ContentValues();
+        cv.put("client_message_id", clientMessageId);
+        cv.put("body", body);
+        getWritableDatabase().insertWithOnConflict("outbox", null, cv, SQLiteDatabase.CONFLICT_IGNORE);
+    }
+
+    public synchronized void removeFromOutbox(String clientMessageId) {
+        getWritableDatabase().delete("outbox", "client_message_id = ?", new String[]{clientMessageId});
+    }
+
+    /** Unacknowledged message bodies, oldest first, keyed by client message id. */
+    public synchronized Map<String, String> getOutbox() {
+        Map<String, String> out = new LinkedHashMap<>();
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT client_message_id, body FROM outbox ORDER BY id ASC", null)) {
+            while (c.moveToNext()) {
+                out.put(c.getString(0), c.getString(1));
+            }
+        }
+        return out;
+    }
+
     public synchronized long getLastSyncedServerId() {
         SQLiteDatabase db = getReadableDatabase();
         try (Cursor c = db.rawQuery(
@@ -276,6 +323,7 @@ public class LocalMessageStore extends SQLiteOpenHelper {
         db.delete("messages", null, null);
         db.delete("ratchet_sessions", null, null);
         db.delete("peer_keys", null, null);
+        db.delete("outbox", null, null);
         db.delete("sync_meta", null, null);
     }
 }

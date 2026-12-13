@@ -1,5 +1,9 @@
 package com.example.chatapp.models;
 
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+
 public class ChatMessage {
     private Long id;
     private Long senderId;
@@ -19,6 +23,7 @@ public class ChatMessage {
     private transient boolean isUploading;
     private transient boolean uploadFailed;
     private transient long latencyMs = -1;
+    private transient boolean decryptFailed;
 
     public ChatMessage() {
         this.messageType = "TEXT";
@@ -30,6 +35,15 @@ public class ChatMessage {
         this.content = content;
         this.messageType = "TEXT";
     }
+
+    /** Local time for display. Uses the current time if the sender's timestamp is missing. */
+    public static String displayTime(Long epochMs) {
+        long ms = epochMs != null && epochMs > 0 ? epochMs : System.currentTimeMillis();
+        return new SimpleDateFormat("d MMM, HH:mm", Locale.getDefault()).format(new Date(ms));
+    }
+
+    public boolean isDecryptFailed() { return decryptFailed; }
+    public void setDecryptFailed(boolean decryptFailed) { this.decryptFailed = decryptFailed; }
 
     public boolean isImage() {
         return "IMAGE".equalsIgnoreCase(messageType);
