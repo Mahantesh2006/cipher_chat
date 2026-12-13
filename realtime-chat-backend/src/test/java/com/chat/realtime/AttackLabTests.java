@@ -4,11 +4,13 @@ import com.chat.realtime.model.ChatMessage;
 import com.chat.realtime.model.UserKeyBundle;
 import com.chat.realtime.repository.ChatMessageRepository;
 import com.chat.realtime.repository.UserKeyBundleRepository;
+import com.chat.realtime.service.ChatMessageService;
 import com.chat.realtime.service.RedisMessagePublisher;
 import com.chat.realtime.service.UserStatusService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.crypto.tink.subtle.AesGcmJce;
+import com.google.crypto.tink.subtle.Ed25519Sign;
 import com.google.crypto.tink.subtle.X25519;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -19,6 +21,8 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
@@ -26,7 +30,9 @@ import java.time.LocalDateTime;
 import java.util.Base64;
 import java.util.Map;
 
-import static org.hamcrest.Matchers.*;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.hasSize;
+import static org.junit.jupiter.api.Assertions.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
@@ -47,6 +53,9 @@ class AttackLabTests {
 
     @Autowired
     private UserKeyBundleRepository keyBundleRepository;
+
+    @Autowired
+    private ChatMessageService chatMessageService;
 
     @MockitoBean
     private RedisMessagePublisher redisMessagePublisher;
@@ -93,23 +102,25 @@ class AttackLabTests {
                 "ciphertext", ct2));
 
         ChatMessage m1 = messageRepository.save(ChatMessage.builder()
-                .senderId(1L).recipientId(2L).content(env1)
+                .senderId(1L).recipientId(2L).content(env1).clientMessageId("lab-" + System.nanoTime())
                 .status(ChatMessage.MessageStatus.SENT)
                 .messageType(ChatMessage.MessageType.TEXT)
-                .createdAt(LocalDateTime.now()).build());
+                .createdAt(LocalDateTime.now().minusMinutes(1)).build());
         ChatMessage m2 = messageRepository.save(ChatMessage.builder()
-                .senderId(1L).recipientId(2L).content(env2)
-                .status(ChatMessage.MessageStatus.SENT)
+                .senderId(1L).recipientId(2L).content(env2).clientMessageId("lab-" + System.nanoTime())
+                .status(ChatMessage.MessageStatus.DELIVERED)
                 .messageType(ChatMessage.MessageType.TEXT)
-                .createdAt(LocalDateTime.now()).build());
+                .createdAt(LocalDateTime.now().minusMinutes(1)).build());
 
+        Ed25519Sign.KeyPair identity = Ed25519Sign.KeyPair.newKeyPair();
+        byte[] signature = new Ed25519Sign(identity.getPrivateKey()).sign(Base64.getDecoder().decode(dhPub));
         keyBundleRepository.save(UserKeyBundle.builder()
                 .userId(2L)
-                .identityKeyEd25519Pub("edPub")
+                .identityKeyEd25519Pub(Base64.getEncoder().encodeToString(identity.getPublicKey()))
                 .identityKeyX25519Pub("xPub")
                 .signedPreKeyId(1L)
                 .signedPreKeyPub(dhPub)
-                .signedPreKeySignature("sig")
+                .signedPreKeySignature(Base64.getEncoder().encodeToString(signature))
                 .updatedAt(LocalDateTime.now())
                 .build());
 
@@ -117,7 +128,8 @@ class AttackLabTests {
         mockMvc.perform(get("/api/attack-lab/db/messages")
                         .header("Authorization", "Bearer " + token))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$", hasSize(greaterThanOrEqualTo(2))));
+                .andExpect(jsonPath("$", hasSize(greaterThanOrEqualTo(2))))
+                .andExpect(jsonPath("$[0].id").value(m2.getId()));
 
         // 2. Test exported session key: decrypts ONLY m1, NOT m2 (forward secrecy)
         mockMvc.perform(post("/api/attack-lab/test-session-key")
@@ -129,22 +141,62 @@ class AttackLabTests {
                 .andExpect(jsonPath("$.messagesDecrypted").value(1))
                 .andExpect(jsonPath("$.decryptedMessageIds[0]").value(m1.getId()));
 
-        // 3. Replay message
-        mockMvc.perform(post("/api/attack-lab/replay/" + m2.getId())
-                        .header("Authorization", "Bearer " + token))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.attack").value("REPLAY_MESSAGE"));
+        // 3. Replay: the verdict comes from the receipts processed by the real message service
+        long replayId = attack("replay/" + m2.getId(), token, "REPLAY_MESSAGE", "VERIFYING");
+        expectAttack(replayId, token, "VERIFYING", 0);
+        chatMessageService.updateMessageStatus(m2.getId(), ChatMessage.MessageStatus.DELIVERED, 2L);
+        expectAttack(replayId, token, "VERIFYING", 1);
+        chatMessageService.updateMessageStatus(m2.getId(), ChatMessage.MessageStatus.DELIVERED, 2L);
+        expectAttack(replayId, token, "COMPLETE", 2)
+                .andExpect(jsonPath("$.result").value("ACCEPTED"));
 
-        // 4. Tamper message
-        mockMvc.perform(post("/api/attack-lab/tamper/" + m1.getId())
-                        .header("Authorization", "Bearer " + token))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.attack").value("CIPHERTEXT_TAMPER"));
+        // A receipt forged by someone other than the recipient is not counted
+        long secondReplay = attack("replay/" + m2.getId(), token, "REPLAY_MESSAGE", "VERIFYING");
+        assertThrows(ResponseStatusException.class, () ->
+                chatMessageService.updateMessageStatus(m2.getId(), ChatMessage.MessageStatus.DELIVERED, 1L));
+        expectAttack(secondReplay, token, "VERIFYING", 0);
 
-        // 5. Swap public key
+        // 4. Tamper with an undelivered message: the recipient fetches the altered copy
+        long tamperId = attack("tamper/" + m1.getId(), token, "CIPHERTEXT_TAMPER", "WAITING_FOR_RECIPIENT");
+        String fetched = chatMessageService.getPendingMessagesSince(2L, m1.getId() - 1).get(0).getContent();
+        assertNotEquals(env1, fetched);
+        assertEquals(env1, messageRepository.findById(m1.getId()).orElseThrow().getContent());
+        expectAttack(tamperId, token, "VERIFYING", 0);
+
+        // 5. Swap public key: verified against a genuinely signed bundle
         mockMvc.perform(post("/api/attack-lab/swap-key/2")
                         .header("Authorization", "Bearer " + token))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.attack").value("PUBLIC_KEY_SWAP"));
+                .andExpect(jsonPath("$.attack").value("PUBLIC_KEY_SWAP"))
+                .andExpect(jsonPath("$.signatureValidBefore").value(true))
+                .andExpect(jsonPath("$.signatureValidAfter").value(false))
+                .andExpect(jsonPath("$.result").value("REJECTED"));
+
+        // The stored key is already bad, so a second swap proves nothing
+        mockMvc.perform(post("/api/attack-lab/swap-key/2")
+                        .header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.result").value("INCONCLUSIVE"));
+
+        mockMvc.perform(get("/api/attack-lab/attacks/999999")
+                        .header("Authorization", "Bearer " + token))
+                .andExpect(status().isNotFound());
+    }
+
+    private long attack(String path, String token, String attack, String state) throws Exception {
+        String body = mockMvc.perform(post("/api/attack-lab/" + path).header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.attack").value(attack))
+                .andExpect(jsonPath("$.state").value(state))
+                .andExpect(jsonPath("$.result").doesNotExist())
+                .andReturn().getResponse().getContentAsString();
+        return objectMapper.readTree(body).get("attackId").asLong();
+    }
+
+    private ResultActions expectAttack(long id, String token, String state, int receipts) throws Exception {
+        return mockMvc.perform(get("/api/attack-lab/attacks/" + id).header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.state").value(state))
+                .andExpect(jsonPath("$.deliveryReceipts").value(receipts));
     }
 }

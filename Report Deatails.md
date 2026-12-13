@@ -372,9 +372,13 @@ Keys the server has already seen are ignored on later uploads, and the phone add
 * A WebSocket client can subscribe only to its own topics and can send only to `/app` destinations. This prevents publishing forged messages directly to another user's topic.
 * The server sets `senderId` from the authenticated login and ignores the value sent by the client.
 
-#### 5.8 Live Attack Lab (`AttackLabController.java`)
+#### 5.8 Live Attack Lab (`com.chat.realtime.attacklab`)
 
-This controller exists only when the `attack-lab` profile is active. In production its addresses return 404.
+This package is loaded only when the `attack-lab` profile is active and `prod` is not. In production its addresses return 404 to a logged-in user and 401 to anyone else.
+
+The examiner opens a dashboard in a browser and logs in with a test account. The page holds no data, and every attack endpoint requires a JWT.
+
+`AttackLabService` measures each outcome. The app sends a delivery receipt only for a message it accepts. After every tampered or replayed message, the server also sends the genuine one and counts the receipts. One receipt means the attack was rejected, two mean it was accepted, and none means the test is inconclusive. For a key swap, the server checks the Ed25519 signature on the stored key before and after the change.
 
 ---
 
@@ -388,6 +392,8 @@ This controller exists only when the `attack-lab` profile is active. In producti
 | `SessionCipherTest` | 5 | Simultaneous first messages, corrupted messages, replayed session setup, reinstallation |
 | `SecurityAuthorizationTests` | 8 | Login required, access to other users' data, topic forgery, prekey reuse, acknowledgements |
 | `AttackLabTests` | 1 | All attack endpoints, and one exported key decrypting exactly one message |
+| `AttackLabServiceTests` | 8 | How receipts decide rejected, accepted and inconclusive; refusal of attacks that cannot be measured |
+| `AttackLabDashboardHttpTests` | 11 | Dashboard page opens without a token; every attack endpoint requires one |
 | Other backend tests | 6 | Startup, production profile, database address conversion, HTTP error codes |
 
 All tests pass. (The Android project also contains one template test.)
@@ -405,8 +411,13 @@ Two Android emulators were driven through the user interface against the real ba
 | Server alters a message before delivery | Rejected; later messages unaffected |
 | Server replaces a user's signed prekey | Message not sent |
 | Contact reinstalls the app | Warning shown; sending blocked until accepted |
+| Dashboard replay while the recipient's app is closed | Reported as inconclusive, not as a success |
 | 612 kB PNG transferred | SHA-256 of the decrypted file identical to the original |
 | Second account used on the same phone | Separate contacts, keys and history |
+
+The replay, alteration and signed prekey attacks were also run from the dashboard in Chrome. Its results for replay and alteration matched the rejections logged by the recipient's app (`ReplayException` and `AEADBadTagException`).
+
+![Attack Lab dashboard after a message was altered before delivery](docs/screenshots/attack-lab.png)
 
 These runs used emulators on one computer. Delivery times on that setup do not represent real networks, so no latency figure is claimed. The test on two physical phones is described in `TWO_PHONE_TEST_CHECKLIST.md`.
 

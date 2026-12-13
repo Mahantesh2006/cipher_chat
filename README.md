@@ -16,18 +16,36 @@ An end-to-end encrypted, real-time Android chat application built with **Java (A
 - **Verification**: 60-digit Safety Numbers + QR code scanning + Trust-On-First-Use (TOFU) key-change warnings.
 
 ## Security Controls
-- JWT authentication required on all REST endpoints except `/api/auth/register`, `/api/auth/login`, `/api/health`, and `/ws/**` (where `JwtChannelInterceptor` enforces JWT on STOMP `CONNECT`, `SUBSCRIBE`, and `SEND`).
+- JWT authentication required on all REST endpoints except `/api/auth/register`, `/api/auth/login`, `/api/health`, the static Attack Lab page (staging only), and `/ws/**` (where `JwtChannelInterceptor` enforces JWT on STOMP `CONNECT`, `SUBSCRIBE`, and `SEND`).
 - `Principal` ownership checks on `/api/messages/**`, `/api/friends/**`, `/api/files/**`, `/api/keys/**`, and STOMP `/topic/messages/{userId}` / `/topic/typing/{userId}` subscriptions.
 - `android:allowBackup="false"`, `android:usesCleartextTraffic="false"`, no plaintext or keys in logs, no `senderContent` duplicate, and no message content or filenames in FCM push notifications.
 
 ## Live Attack Lab (Staging Only)
-Enabled **only** when `SPRING_PROFILES_ACTIVE=attack-lab` (`com.chat.realtime.attacklab.*` is excluded in `prod`):
-- Dashboard: `GET /api/attack-lab/dashboard`
-- Inspect DB: `GET /api/attack-lab/db/messages`, `GET /api/attack-lab/db/bundles`
-- Tamper Ciphertext: `POST /api/attack-lab/tamper/{messageId}`
-- Replay Message: `POST /api/attack-lab/replay/{messageId}`
-- Swap Public Key: `POST /api/attack-lab/swap-key/{userId}`
-- Test Exported Session Key: `POST /api/attack-lab/test-session-key`
+Enabled only when `SPRING_PROFILES_ACTIVE=attack-lab`. If `prod` is also active, `prod` wins and nothing in `com.chat.realtime.attacklab` is loaded.
+
+Open `https://<staging-host>/api/attack-lab/dashboard` in a browser and log in with a test account. The page itself opens without a token because its login form is what obtains one. It contains no data, and every endpoint below still requires a JWT.
+
+| Button | Endpoint |
+|---|---|
+| Read DB messages | `GET /api/attack-lab/db/messages` (newest first) |
+| Read key bundles | `GET /api/attack-lab/db/bundles` |
+| Tamper | `POST /api/attack-lab/tamper/{messageId}` |
+| Replay | `POST /api/attack-lab/replay/{messageId}` |
+| Swap signed prekey | `POST /api/attack-lab/swap-key/{userId}` |
+| Decrypt DB with key | `POST /api/attack-lab/test-session-key` |
+| (polled by the page) | `GET /api/attack-lab/attacks/{attackId}` |
+
+**How a result is measured.** The app sends a delivery receipt only for a message it accepts. After each tamper or replay, the server also sends the genuine message and counts the receipts:
+
+| Receipts | Result |
+|---|---|
+| 1 | `REJECTED`: only the genuine message was acknowledged |
+| 2 | `ACCEPTED`: the attack worked |
+| 0 | `INCONCLUSIVE`: the app did not answer, so nothing was proven |
+
+A reconnect in the middle of a test also gives `INCONCLUSIVE`. The key swap is measured on the server, by checking the Ed25519 signature before and after the swap. The app makes the same check before it starts a new session.
+
+Any account on the staging server can run these attacks and read the stored ciphertext, so use test accounts only. Results are kept in memory. If the server restarts while a tampered message is still waiting for its recipient, that message stays altered.
 
 ## Reliability
 - Several sessions per contact, so both users can send the first message at once.
@@ -74,5 +92,6 @@ To use a backend on your own computer from an emulator:
 Plain HTTP is allowed only in debug builds, and only for `10.0.2.2` and `localhost`.
 
 ## Documentation
+- [Project Status](PROJECT_STATUS.md)
 - [Threat Model & Honest Limitations](THREAT_MODEL.md)
 - [Two-Phone Live Test Checklist](TWO_PHONE_TEST_CHECKLIST.md)

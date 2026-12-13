@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.context.ApplicationContext;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
@@ -15,6 +16,7 @@ import org.springframework.test.web.servlet.MvcResult;
 
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -27,7 +29,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "JWT_SECRET=prod-test-secret-must-be-at-least-32-characters-long!"
 })
 @AutoConfigureMockMvc
-@ActiveProfiles({"test", "prod"})
+@ActiveProfiles({"test", "attack-lab", "prod"}) // prod must win even if the lab is enabled by mistake
 class ProdProfileExclusionTests {
 
     @Autowired
@@ -35,6 +37,9 @@ class ProdProfileExclusionTests {
 
     @Autowired
     private ObjectMapper objectMapper;
+
+    @Autowired
+    private ApplicationContext context;
 
     @MockitoBean
     private RedisMessagePublisher redisMessagePublisher;
@@ -59,5 +64,14 @@ class ProdProfileExclusionTests {
         mockMvc.perform(get("/api/attack-lab/dashboard")
                         .header("Authorization", "Bearer " + token))
                 .andExpect(status().isNotFound());
+
+        // Without a token the page must not open either
+        mockMvc.perform(get("/api/attack-lab/dashboard"))
+                .andExpect(status().isUnauthorized());
+
+        for (String bean : context.getBeanDefinitionNames()) {
+            Class<?> type = context.getType(bean);
+            assertFalse(type != null && type.getName().startsWith("com.chat.realtime.attacklab"), bean);
+        }
     }
 }

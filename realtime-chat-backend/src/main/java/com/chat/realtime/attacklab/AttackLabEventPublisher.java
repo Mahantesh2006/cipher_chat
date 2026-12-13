@@ -2,14 +2,13 @@ package com.chat.realtime.attacklab;
 
 import com.chat.realtime.dto.ChatMessageDto;
 import lombok.RequiredArgsConstructor;
-import org.springframework.context.annotation.Profile;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Component;
 
 import java.util.Map;
 
 @Component
-@Profile("attack-lab")
+@AttackLabOnly
 @RequiredArgsConstructor
 public class AttackLabEventPublisher {
 

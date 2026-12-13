@@ -1,6 +1,7 @@
 package com.chat.realtime.service;
 
 import com.chat.realtime.attacklab.AttackLabEventPublisher;
+import com.chat.realtime.attacklab.AttackLabService;
 import com.chat.realtime.dto.ChatMessageDto;
 import com.chat.realtime.model.ChatMessage;
 import com.chat.realtime.repository.ChatMessageRepository;
@@ -32,6 +33,9 @@ public class ChatMessageService {
 
     @Autowired(required = false)
     private AttackLabEventPublisher attackLabEventPublisher;
+
+    @Autowired(required = false)
+    private AttackLabService attackLabService;
 
     public ChatMessageDto processMessage(ChatMessageDto chatMessageDto) {
         ChatMessage.MessageType type = chatMessageDto.getMessageType() != null
@@ -98,6 +102,10 @@ public class ChatMessageService {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Only the recipient can acknowledge a message");
         }
 
+        if (attackLabService != null) {
+            attackLabService.observeReceipt(messageId, newStatus);
+        }
+
         // Receipts can arrive out of order; never move READ back to DELIVERED.
         if (newStatus == null || (message.getStatus() != null
                 && newStatus.ordinal() <= message.getStatus().ordinal())) {
@@ -128,10 +136,14 @@ public class ChatMessageService {
 
     public List<ChatMessageDto> getPendingMessagesSince(Long recipientId, Long afterId) {
         long cursor = afterId != null ? afterId : 0L;
-        return repository.findByRecipientIdAndIdGreaterThanOrderByIdAsc(recipientId, cursor)
+        List<ChatMessageDto> pending = repository.findByRecipientIdAndIdGreaterThanOrderByIdAsc(recipientId, cursor)
                 .stream()
                 .map(this::toDto)
                 .collect(Collectors.toList());
+        if (attackLabService != null) {
+            attackLabService.observeSync(recipientId, pending);
+        }
+        return pending;
     }
 
     private ChatMessageDto toDto(ChatMessage msg) {

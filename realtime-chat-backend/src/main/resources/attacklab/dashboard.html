@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>CipherLab Chat: Live Attack Lab</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 24px auto; padding: 0 16px; max-width: 1000px; }
+    h1 { color: #38bdf8; font-size: 1.5rem; }
+    h2 { font-size: 1.05rem; margin-top: 0; }
+    p { color: #94a3b8; margin: 4px 0 12px; }
+    section { background: #1e293b; padding: 16px; border-radius: 8px; margin-bottom: 16px; }
+    input, button { padding: 8px 12px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #fff; margin: 0 8px 8px 0; font: inherit; }
+    button { background: #0369a1; border-color: transparent; cursor: pointer; }
+    button.danger { background: #b91c1c; }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    pre { background: #020617; padding: 12px; border-radius: 6px; overflow: auto; max-height: 360px; white-space: pre-wrap; word-break: break-all; }
+    #verdict { font-weight: 700; padding: 10px 12px; border-radius: 6px; background: #334155; }
+    #verdict[data-result=REJECTED] { background: #065f46; }
+    #verdict[data-result=ACCEPTED], #verdict[data-result=ERROR] { background: #991b1b; }
+    #verdict[data-result=INCONCLUSIVE] { background: #92400e; }
+  </style>
+</head>
+<body>
+  <h1>CipherLab Chat: Live Attack Lab</h1>
+  <p>Staging only. These controls attack real stored messages and real connected phones.</p>
+
+  <section>
+    <h2>1. Log in with a test account</h2>
+    <form id="loginForm">
+      <input id="user" placeholder="Username" aria-label="Username" autocomplete="username"/>
+      <input id="pass" type="password" placeholder="Password" aria-label="Password" autocomplete="current-password"/>
+      <button id="loginBtn">Log in</button>
+      <span id="authStatus" role="status">Not logged in</span>
+    </form>
+  </section>
+
+  <section>
+    <h2>2. See what the server can read</h2>
+    <button class="api" id="loadDb" disabled>Read DB messages</button>
+    <button class="api" id="loadBundles" disabled>Read key bundles</button>
+  </section>
+
+  <section>
+    <h2>3. Attack a message</h2>
+    <p>Keep the recipient's app open. To test AES-GCM, take the recipient offline, send a message, tamper with it, then reconnect.</p>
+    <input id="messageId" type="number" min="1" placeholder="Message ID" aria-label="Message ID"/>
+    <button class="api danger" id="tamper" disabled>Tamper</button>
+    <button class="api danger" id="replay" disabled>Replay</button>
+  </section>
+
+  <section>
+    <h2>4. Swap a user's public key</h2>
+    <input id="userId" type="number" min="1" placeholder="User ID" aria-label="User ID"/>
+    <button class="api danger" id="swap" disabled>Swap signed prekey</button>
+  </section>
+
+  <section>
+    <h2>5. Try one key against every stored message</h2>
+    <input id="exportedKey" placeholder="Base64 32-byte key" aria-label="Base64 key" size="46"/>
+    <button class="api danger" id="testKey" disabled>Decrypt DB with key</button>
+  </section>
+
+  <section>
+    <h2>Result</h2>
+    <div id="verdict" role="status">Nothing run yet</div>
+    <p id="observed"></p>
+    <p id="expected"></p>
+    <pre id="output">Server responses appear here.</pre>
+  </section>
+
+  <script>
+    const $ = id => document.getElementById(id);
+    let jwt = '';      // kept in memory only
+    let latest = 0;    // ignore responses from an earlier click
+
+    function show(verdict, result, body) {
+      $('verdict').textContent = verdict;
+      $('verdict').dataset.result = result || '';
+      $('observed').textContent = body && body.observed ? 'Observed: ' + body.observed : '';
+      $('expected').textContent = body && body.expectedDefence ? 'Expected from the design: ' + body.expectedDefence : '';
+      $('output').textContent = body === undefined ? '' : JSON.stringify(body, null, 2);
+    }
+
+    async function request(path, method, body, token) {
+      const headers = {};
+      if (token) headers['Authorization'] = 'Bearer ' + token;
+      if (body) headers['Content-Type'] = 'application/json';
+      const res = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+      const text = await res.text();
+      let data;
+      try { data = JSON.parse(text); } catch { data = { error: text || res.statusText }; }
+      if (!res.ok) throw Object.assign(new Error(data.error || 'HTTP ' + res.status), { status: res.status, data });
+      return data;
+    }
+
+    function setLoggedIn(name) {
+      $('authStatus').textContent = name ? 'Logged in as ' + name : 'Not logged in';
+      document.querySelectorAll('.api').forEach(b => b.disabled = !name);
+    }
+
+    function fail(e) {
+      if (e.status === 401 && jwt) { jwt = ''; setLoggedIn(''); }
+      show('Error: ' + e.message, 'ERROR', e.data);
+    }
+
+    async function run(path, method, body, describe) {
+      const mine = ++latest;
+      show('Working…', '');
+      try {
+        let data = await request('/api/attack-lab/' + path, method, body, jwt);
+        while (mine === latest) {
+          show(describe(data), data.result, data);
+          if (!data.attackId || data.state === 'COMPLETE') return;
+          await new Promise(r => setTimeout(r, 1000));
+          data = await request('/api/attack-lab/attacks/' + data.attackId, 'GET', null, jwt);
+        }
+      } catch (e) { if (mine === latest) fail(e); }
+    }
+
+    const LABELS = {
+      REJECTED: 'Attack REJECTED',
+      ACCEPTED: 'Attack ACCEPTED: the defence failed',
+      INCONCLUSIVE: 'INCONCLUSIVE: nothing proven',
+      WAITING_FOR_RECIPIENT: 'Waiting for the recipient to reconnect',
+      VERIFYING: 'Measuring the app’s response…'
+    };
+    const verdict = d => LABELS[d.result || d.state] || 'Done';
+
+    function idFrom(field) {
+      const id = Number($(field).value);
+      if (Number.isInteger(id) && id > 0) return id;
+      latest++;
+      show('Enter a valid ID first', 'ERROR');
+      return null;
+    }
+    const attack = (kind, field) => () => {
+      const id = idFrom(field);
+      if (id) run(kind + '/' + id, 'POST', null, verdict);
+    };
+
+    $('loginForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      jwt = ''; setLoggedIn('');
+      try {
+        const data = await request('/api/auth/login', 'POST', { username: $('user').value, password: $('pass').value });
+        jwt = data.token; $('pass').value = ''; setLoggedIn(data.username);
+      } catch (err) { $('authStatus').textContent = 'Login failed: ' + err.message; }
+    });
+    $('loadDb').addEventListener('click', () => run('db/messages', 'GET', null, d => d.length + ' stored messages'));
+    $('loadBundles').addEventListener('click', () => run('db/bundles', 'GET', null, d => d.length + ' key bundles'));
+    $('tamper').addEventListener('click', attack('tamper', 'messageId'));
+    $('replay').addEventListener('click', attack('replay', 'messageId'));
+    $('swap').addEventListener('click', attack('swap-key', 'userId'));
+    $('testKey').addEventListener('click', () => run('test-session-key', 'POST',
+      { exportedKeyB64: $('exportedKey').value.trim() },
+      d => 'Decrypted ' + d.messagesDecrypted + ' of ' + d.totalMessagesInDb + ' messages'));
+  </script>
+</body>
+</html>
