@@ -2,385 +2,309 @@ package com.example.chatapp.api;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.util.Base64;
 import android.util.Log;
 
-import java.nio.charset.StandardCharsets;
-import java.security.KeyFactory;
-import java.security.KeyPair;
-import java.security.KeyPairGenerator;
-import java.security.PrivateKey;
-import java.security.PublicKey;
-import java.security.spec.PKCS8EncodedKeySpec;
-import java.security.spec.X509EncodedKeySpec;
-import java.math.BigInteger;
-import java.security.interfaces.RSAPublicKey;
-import java.security.interfaces.RSAPrivateKey;
+import com.example.chatapp.crypto.KeystoreCryptoBox;
+import com.example.chatapp.crypto.RatchetEngine;
+import com.example.chatapp.crypto.RatchetModels.*;
+import com.example.chatapp.crypto.SignalProtocolPrimitives;
+import com.example.chatapp.crypto.SignalProtocolPrimitives.KeyPairBytes;
+import com.example.chatapp.storage.LocalMessageStore;
+import com.google.gson.Gson;
+import com.google.gson.reflect.TypeToken;
 
-import javax.crypto.Cipher;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.InputStream;
-import java.io.OutputStream;
-import java.security.SecureRandom;
+import java.lang.reflect.Type;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 
 /**
- * Manages RSA 2048-bit keypair for end-to-end encryption.
- *
- * Key storage:
- *   - Public key:  SharedPreferences (also sent to server via friend requests)
- *   - Private key: SharedPreferences on device ONLY — never leaves the device
- *
- * You can inspect the keys during a demo via Android Studio's Device File Explorer:
- *   /data/data/com.example.chatapp/shared_prefs/CryptoPrefs.xml
+ * Manages CipherLab Chat's Signal-inspired end-to-end encryption:
+ * - Ed25519 identity signing keys + X25519 identity agreement keys
+ * - Signed Prekey + One-Time Prekeys for Simplified X3DH
+ * - Double Ratchet sessions with HKDF-SHA256 & AES-256-GCM (AAD)
+ * - Tink AesGcmHkdfStreaming for chunked file encryption
+ * - All private keys, ratchet states, and local chat history encrypted at rest
+ *   using an Android Keystore AES-256-GCM master key.
  */
-public class CryptoManager {
+public class CryptoManager implements RatchetEngine.PreKeyLookup {
     private static final String TAG = "CryptoManager";
-    private static final String PREF_NAME = "CryptoPrefs";
-    private static final String KEY_PUBLIC = "rsa_public_key";
-    private static final String KEY_PRIVATE = "rsa_private_key";
-    private static final String RSA_ALGORITHM = "RSA";
-    private static final String RSA_TRANSFORMATION = "RSA/ECB/PKCS1Padding";
+    private static final String PREF_NAME = "CipherLabCryptoPrefs";
+    private static final String KEY_IDENTITY = "enc_identity_keys";
+    private static final String KEY_SIGNED_PREKEY = "enc_signed_prekey";
+    private static final String KEY_ONE_TIME_PREKEYS = "enc_one_time_prekeys";
+    private static final String KEY_NEXT_OPK_ID = "next_opk_id";
 
     private final SharedPreferences prefs;
-    private PublicKey publicKey;
-    private PrivateKey privateKey;
+    private final KeystoreCryptoBox cryptoBox;
+    private final LocalMessageStore messageStore;
+    private final Gson gson = new Gson();
+
+    private IdentityKeyPair identityKeys;
+    private SignedPreKeyPair signedPreKey;
+    private Map<Long, OneTimePreKeyPair> oneTimePreKeys;
 
     public CryptoManager(Context context) {
-        prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+        Context appCtx = context.getApplicationContext();
+        this.prefs = appCtx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+        this.cryptoBox = new KeystoreCryptoBox();
+        this.messageStore = new LocalMessageStore(appCtx, cryptoBox);
         loadOrGenerateKeys();
     }
 
-    private void loadOrGenerateKeys() {
-        String pubStr = prefs.getString(KEY_PUBLIC, null);
-        String privStr = prefs.getString(KEY_PRIVATE, null);
-
-        if (pubStr != null && privStr != null) {
-            try {
-                byte[] pubBytes = Base64.decode(pubStr, Base64.NO_WRAP);
-                byte[] privBytes = Base64.decode(privStr, Base64.NO_WRAP);
-                KeyFactory kf = KeyFactory.getInstance(RSA_ALGORITHM);
-                publicKey = kf.generatePublic(new X509EncodedKeySpec(pubBytes));
-                privateKey = kf.generatePrivate(new PKCS8EncodedKeySpec(privBytes));
-                Log.d(TAG, "Loaded existing RSA keypair from SharedPreferences");
-            } catch (Exception e) {
-                Log.e(TAG, "Failed to load keys, generating new ones", e);
-                generateNewKeyPair();
-            }
-        } else {
-            generateNewKeyPair();
-        }
+    public LocalMessageStore getMessageStore() {
+        return messageStore;
     }
 
-    private void generateNewKeyPair() {
+    private synchronized void loadOrGenerateKeys() {
         try {
-            KeyPairGenerator kpg = KeyPairGenerator.getInstance(RSA_ALGORITHM);
-            kpg.initialize(2048);
-            KeyPair kp = kpg.generateKeyPair();
-            publicKey = kp.getPublic();
-            privateKey = kp.getPrivate();
+            String encId = prefs.getString(KEY_IDENTITY, null);
+            String encSpk = prefs.getString(KEY_SIGNED_PREKEY, null);
+            String encOpks = prefs.getString(KEY_ONE_TIME_PREKEYS, null);
 
-            String pubStr = Base64.encodeToString(publicKey.getEncoded(), Base64.NO_WRAP);
-            String privStr = Base64.encodeToString(privateKey.getEncoded(), Base64.NO_WRAP);
-
-            prefs.edit()
-                    .putString(KEY_PUBLIC, pubStr)
-                    .putString(KEY_PRIVATE, privStr)
-                    .apply();
-
-            Log.d(TAG, "Generated new RSA 2048-bit keypair");
-            Log.d(TAG, "Public key (first 50 chars): " + pubStr.substring(0, Math.min(50, pubStr.length())) + "...");
+            if (encId != null && encSpk != null && encOpks != null) {
+                identityKeys = gson.fromJson(cryptoBox.decryptString(encId), IdentityKeyPair.class);
+                signedPreKey = gson.fromJson(cryptoBox.decryptString(encSpk), SignedPreKeyPair.class);
+                Type mapType = new TypeToken<Map<Long, OneTimePreKeyPair>>() {}.getType();
+                oneTimePreKeys = gson.fromJson(cryptoBox.decryptString(encOpks), mapType);
+                if (oneTimePreKeys == null) oneTimePreKeys = new HashMap<>();
+                return;
+            }
         } catch (Exception e) {
-            Log.e(TAG, "Failed to generate RSA keypair", e);
+            Log.w(TAG, "Re-initializing keystore-protected identity keys");
+        }
+        generateFreshIdentityAndPreKeys();
+    }
+
+    private synchronized void generateFreshIdentityAndPreKeys() {
+        try {
+            KeyPairBytes ed = SignalProtocolPrimitives.generateEd25519KeyPair();
+            KeyPairBytes x = SignalProtocolPrimitives.generateX25519KeyPair();
+
+            identityKeys = new IdentityKeyPair();
+            identityKeys.ed25519PrivB64 = SignalProtocolPrimitives.b64(ed.privateKey);
+            identityKeys.ed25519PubB64 = SignalProtocolPrimitives.b64(ed.publicKey);
+            identityKeys.x25519PrivB64 = SignalProtocolPrimitives.b64(x.privateKey);
+            identityKeys.x25519PubB64 = SignalProtocolPrimitives.b64(x.publicKey);
+
+            KeyPairBytes spk = SignalProtocolPrimitives.generateX25519KeyPair();
+            byte[] sig = SignalProtocolPrimitives.signEd25519(ed.privateKey, spk.publicKey);
+
+            signedPreKey = new SignedPreKeyPair();
+            signedPreKey.keyId = 1L;
+            signedPreKey.privB64 = SignalProtocolPrimitives.b64(spk.privateKey);
+            signedPreKey.pubB64 = SignalProtocolPrimitives.b64(spk.publicKey);
+            signedPreKey.signatureB64 = SignalProtocolPrimitives.b64(sig);
+
+            oneTimePreKeys = new HashMap<>();
+            List<OneTimePreKeyPair> batch = generateOneTimePreKeysInternal(20);
+            for (OneTimePreKeyPair p : batch) {
+                oneTimePreKeys.put(p.keyId, p);
+            }
+
+            persistKeys();
+        } catch (Exception e) {
+            throw new IllegalStateException("Failed to generate identity keys", e);
         }
     }
 
-    /** Returns the user's public key as a Base64-encoded string (X.509 format). */
-    public String getPublicKeyBase64() {
-        return Base64.encodeToString(publicKey.getEncoded(), Base64.NO_WRAP);
+    private List<OneTimePreKeyPair> generateOneTimePreKeysInternal(int count)
+            throws GeneralSecurityException {
+        long nextId = prefs.getLong(KEY_NEXT_OPK_ID, 1L);
+        List<OneTimePreKeyPair> generated = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            KeyPairBytes kp = SignalProtocolPrimitives.generateX25519KeyPair();
+            OneTimePreKeyPair opk = new OneTimePreKeyPair();
+            opk.keyId = nextId++;
+            opk.privB64 = SignalProtocolPrimitives.b64(kp.privateKey);
+            opk.pubB64 = SignalProtocolPrimitives.b64(kp.publicKey);
+            generated.add(opk);
+        }
+        prefs.edit().putLong(KEY_NEXT_OPK_ID, nextId).apply();
+        return generated;
     }
 
-    /**
-     * Encrypts plaintext using the recipient's RSA public key.
-     * Max plaintext length: ~245 bytes for RSA 2048-bit with PKCS1Padding.
-     *
-     * @param plaintext                The message to encrypt
-     * @param recipientPublicKeyBase64 Recipient's public key (Base64-encoded X.509)
-     * @return Base64-encoded ciphertext, or null on failure
-     */
-//    public String encrypt(String plaintext, String recipientPublicKeyBase64) {
-//        try {
-//            byte[] pubBytes = Base64.decode(recipientPublicKeyBase64, Base64.NO_WRAP);
-//            KeyFactory kf = KeyFactory.getInstance(RSA_ALGORITHM);
-//            PublicKey recipientKey = kf.generatePublic(new X509EncodedKeySpec(pubBytes));
-//
-//            Cipher cipher = Cipher.getInstance(RSA_TRANSFORMATION);
-//            cipher.init(Cipher.ENCRYPT_MODE, recipientKey);
-//            byte[] encrypted = cipher.doFinal(plaintext.getBytes(StandardCharsets.UTF_8));
-//            return Base64.encodeToString(encrypted, Base64.NO_WRAP);
-//        } catch (Exception e) {
-//            Log.e(TAG, "Encryption failed", e);
-//            return null;
-//        }
-//    }
+    private synchronized void persistKeys() throws Exception {
+        prefs.edit()
+                .putString(KEY_IDENTITY, cryptoBox.encryptString(gson.toJson(identityKeys)))
+                .putString(KEY_SIGNED_PREKEY, cryptoBox.encryptString(gson.toJson(signedPreKey)))
+                .putString(KEY_ONE_TIME_PREKEYS, cryptoBox.encryptString(gson.toJson(oneTimePreKeys)))
+                .apply();
+    }
 
+    public String getPublicKeyBase64() {
+        return identityKeys.x25519PubB64;
+    }
 
-    public String encrypt(String plaintext, String recipientPublicKeyBase64) {
-        try {
-            // 1. Load recipient's public key
-            byte[] pubBytes = Base64.decode(recipientPublicKeyBase64, Base64.NO_WRAP);
-            KeyFactory kf = KeyFactory.getInstance(RSA_ALGORITHM);
-            PublicKey recipientKey = kf.generatePublic(new X509EncodedKeySpec(pubBytes));
-            RSAPublicKey rsaRecipientKey = (RSAPublicKey) recipientKey;
+    public IdentityKeyPair getIdentityKeys() {
+        return identityKeys;
+    }
 
-            BigInteger eRecipient = rsaRecipientKey.getPublicExponent();
-            BigInteger nRecipient = rsaRecipientKey.getModulus();
+    public synchronized Map<String, Object> buildKeyBundleUploadPayload() {
+        Map<String, Object> payload = new HashMap<>();
+        payload.put("identityKeyEd25519Pub", identityKeys.ed25519PubB64);
+        payload.put("identityKeyX25519Pub", identityKeys.x25519PubB64);
+        payload.put("signedPreKeyId", signedPreKey.keyId);
+        payload.put("signedPreKeyPub", signedPreKey.pubB64);
+        payload.put("signedPreKeySignature", signedPreKey.signatureB64);
 
-            // 2. Load our own keys
-            RSAPrivateKey rsaOwnPrivateKey = (RSAPrivateKey) privateKey;
-            BigInteger dOwn = rsaOwnPrivateKey.getPrivateExponent();
-            BigInteger nOwn = rsaOwnPrivateKey.getModulus();
+        List<Map<String, Object>> opkList = new ArrayList<>();
+        for (OneTimePreKeyPair p : oneTimePreKeys.values()) {
+            Map<String, Object> item = new HashMap<>();
+            item.put("keyId", p.keyId);
+            item.put("publicKey", p.pubB64);
+            opkList.add(item);
+        }
+        payload.put("oneTimePreKeys", opkList);
+        return payload;
+    }
 
-            // 3. Message as positive BigInteger
-            BigInteger m = new BigInteger(1, plaintext.getBytes(StandardCharsets.UTF_8));
+    public synchronized List<Map<String, Object>> generateReplenishPreKeys(int count) throws Exception {
+        List<OneTimePreKeyPair> batch = generateOneTimePreKeysInternal(count);
+        List<Map<String, Object>> out = new ArrayList<>(count);
+        for (OneTimePreKeyPair p : batch) {
+            oneTimePreKeys.put(p.keyId, p);
+            Map<String, Object> item = new HashMap<>();
+            item.put("keyId", p.keyId);
+            item.put("publicKey", p.pubB64);
+            out.add(item);
+        }
+        persistKeys();
+        return out;
+    }
 
-            // Verify bounds
-            if (m.compareTo(nOwn) >= 0 || m.compareTo(nRecipient) >= 0) {
-                Log.e(TAG, "Message too large for moduli");
-                return null;
+    public synchronized boolean hasSession(long peerId) {
+        return messageStore.loadRatchetState(peerId) != null;
+    }
+
+    public synchronized void initSessionWithBundle(RemoteKeyBundle bundle) throws Exception {
+        if (!RatchetEngine.verifySignedPreKey(bundle)) {
+            throw new RatchetEngine.KeyVerificationException(
+                    "Signed Prekey signature invalid — possible key swap!");
+        }
+        messageStore.checkAndPinPeerKey(
+                bundle.userId, bundle.identityKeyEd25519Pub, bundle.identityKeyX25519Pub);
+        RatchetState state = RatchetEngine.initAliceSession(identityKeys, bundle);
+        messageStore.saveRatchetState(bundle.userId, state);
+    }
+
+    public synchronized String encryptForPeer(long selfId, long peerId, String plaintext) throws Exception {
+        RatchetState state = messageStore.loadRatchetState(peerId);
+        if (state == null) {
+            throw new IllegalStateException("No Double Ratchet session for peer " + peerId);
+        }
+        RatchetEnvelope envelope = RatchetEngine.encrypt(
+                state, selfId, peerId, plaintext.getBytes(StandardCharsets.UTF_8));
+        messageStore.saveRatchetState(peerId, state);
+        return gson.toJson(envelope);
+    }
+
+    public synchronized String decryptFromPeer(long selfId, long peerId, String envelopeJson) throws Exception {
+        RatchetEnvelope envelope = gson.fromJson(envelopeJson, RatchetEnvelope.class);
+        if (envelope == null || envelope.header == null) {
+            throw new GeneralSecurityException("Invalid encrypted envelope");
+        }
+
+        RatchetState state = messageStore.loadRatchetState(peerId);
+        if (state == null) {
+            if (envelope.header.x3dh == null) {
+                throw new IllegalStateException("Missing X3DH header for new session");
             }
-
-            BigInteger c;
-            Log.d(TAG, "========== DOUBLE RSA ENCRYPTION ==========");
-            Log.d(TAG, "Plaintext = " + plaintext);
-            Log.d(TAG, "M = " + m);
-            Log.d(TAG, "nOwn (Sender) = " + nOwn);
-            Log.d(TAG, "nRecipient (Recipient) = " + nRecipient);
-
-            // Compare moduli to prevent info loss
-            if (nOwn.compareTo(nRecipient) < 0) {
-                // n_sender < n_recipient: Sign (own private) then Encrypt (recipient public)
-                Log.d(TAG, "Order: Sign first, then Encrypt (n_sender < n_recipient)");
-                BigInteger mSigned = m.modPow(dOwn, nOwn);
-                Log.d(TAG, "M_signed = M^d_sender mod n_sender = " + mSigned);
-                c = mSigned.modPow(eRecipient, nRecipient);
-                Log.d(TAG, "C = M_signed^e_recipient mod n_recipient = " + c);
-            } else {
-                // n_recipient < n_sender: Encrypt (recipient public) then Sign (own private)
-                Log.d(TAG, "Order: Encrypt first, then Sign (n_recipient <= n_sender)");
-                BigInteger mEncrypted = m.modPow(eRecipient, nRecipient);
-                Log.d(TAG, "M_encrypted = M^e_recipient mod n_recipient = " + mEncrypted);
-                c = mEncrypted.modPow(dOwn, nOwn);
-                Log.d(TAG, "C = M_encrypted^d_sender mod n_sender = " + c);
+            X3dhHeader x3dh = envelope.header.x3dh;
+            messageStore.checkAndPinPeerKey(
+                    peerId, x3dh.senderIdentityEd25519Pub, x3dh.senderIdentityX25519Pub);
+            state = RatchetEngine.initBobSession(identityKeys, signedPreKey, this, peerId, x3dh);
+        } else if (envelope.header.x3dh != null) {
+            X3dhHeader x3dh = envelope.header.x3dh;
+            if (!x3dh.senderIdentityEd25519Pub.equals(state.peerIdentityEd25519PubB64)) {
+                // Peer re-installed or rotated identity key: flag key-change warning & re-initialize
+                messageStore.checkAndPinPeerKey(
+                        peerId, x3dh.senderIdentityEd25519Pub, x3dh.senderIdentityX25519Pub);
+                state = RatchetEngine.initBobSession(identityKeys, signedPreKey, this, peerId, x3dh);
             }
-            Log.d(TAG, "==========================================");
+        }
 
-            return Base64.encodeToString(c.toByteArray(), Base64.NO_WRAP);
-        } catch (Exception ex) {
-            Log.e(TAG, "Encryption failed", ex);
+        byte[] pt = RatchetEngine.decrypt(state, peerId, selfId, envelope);
+        messageStore.saveRatchetState(peerId, state);
+        return new String(pt, StandardCharsets.UTF_8);
+    }
+
+    public String computeSafetyNumber(long selfId, long peerId) throws GeneralSecurityException {
+        LocalMessageStore.PeerKeyRecord peer = messageStore.getPeerKey(peerId);
+        if (peer == null) {
             return null;
         }
+        return SignalProtocolPrimitives.computeSafetyNumber(
+                selfId,
+                SignalProtocolPrimitives.unb64(identityKeys.ed25519PubB64),
+                SignalProtocolPrimitives.unb64(identityKeys.x25519PubB64),
+                peerId,
+                SignalProtocolPrimitives.unb64(peer.ed25519PubB64),
+                SignalProtocolPrimitives.unb64(peer.x25519PubB64)
+        );
     }
 
-    /**
-     * Decrypts ciphertext using this user's private key and validates authenticity using the sender's public key.
-     *
-     * @param ciphertextBase64 Base64-encoded ciphertext
-     * @param senderPublicKeyBase64 Sender's public key (Base64-encoded X.509)
-     * @return Decrypted plaintext, or "[Decryption failed]" on error
-     */
-    public String decrypt(String ciphertextBase64, String senderPublicKeyBase64) {
+    @Override
+    public byte[] getSignedPreKeyPrivate(long signedPreKeyId) {
+        if (signedPreKey != null && signedPreKey.keyId == signedPreKeyId) {
+            return SignalProtocolPrimitives.unb64(signedPreKey.privB64);
+        }
+        return null;
+    }
+
+    @Override
+    public synchronized byte[] consumeOneTimePreKeyPrivate(long oneTimePreKeyId) {
+        OneTimePreKeyPair pair = oneTimePreKeys.remove(oneTimePreKeyId);
+        if (pair == null) return null;
         try {
-            // 1. Decode ciphertext
-            byte[] cipherBytes = Base64.decode(ciphertextBase64, Base64.NO_WRAP);
-            BigInteger c = new BigInteger(1, cipherBytes);
-
-            // 2. Load sender's public key
-            byte[] pubBytes = Base64.decode(senderPublicKeyBase64, Base64.NO_WRAP);
-            KeyFactory kf = KeyFactory.getInstance(RSA_ALGORITHM);
-            PublicKey senderKey = kf.generatePublic(new X509EncodedKeySpec(pubBytes));
-            RSAPublicKey rsaSenderKey = (RSAPublicKey) senderKey;
-
-            BigInteger eSender = rsaSenderKey.getPublicExponent();
-            BigInteger nSender = rsaSenderKey.getModulus();
-
-            // 3. Load our own keys (recipient)
-            RSAPrivateKey rsaOwnPrivateKey = (RSAPrivateKey) privateKey;
-            BigInteger dOwn = rsaOwnPrivateKey.getPrivateExponent();
-            BigInteger nOwn = rsaOwnPrivateKey.getModulus();
-
-            BigInteger m;
-            Log.d(TAG, "========== DOUBLE RSA DECRYPTION ==========");
-            Log.d(TAG, "Ciphertext C = " + c);
-            Log.d(TAG, "nSender (Sender) = " + nSender);
-            Log.d(TAG, "nOwn (Recipient) = " + nOwn);
-
-            // Compare moduli to determine decryption order
-            if (nSender.compareTo(nOwn) < 0) {
-                // n_sender < n_recipient: Sign first, then Encrypt
-                // Decryption order: Decrypt (own private) then Unsign (sender public)
-                Log.d(TAG, "Order: Decrypt first, then Unsign (n_sender < n_recipient)");
-                BigInteger mSigned = c.modPow(dOwn, nOwn);
-                Log.d(TAG, "M_signed = C^d_recipient mod n_recipient = " + mSigned);
-                m = mSigned.modPow(eSender, nSender);
-                Log.d(TAG, "M = M_signed^e_sender mod n_sender = " + m);
-            } else {
-                // n_recipient < n_sender: Encrypt first, then Sign
-                // Decryption order: Unsign (sender public) then Decrypt (own private)
-                Log.d(TAG, "Order: Unsign first, then Decrypt (n_recipient <= n_sender)");
-                BigInteger mEncrypted = c.modPow(eSender, nSender);
-                Log.d(TAG, "M_encrypted = C^e_sender mod n_sender = " + mEncrypted);
-                m = mEncrypted.modPow(dOwn, nOwn);
-                Log.d(TAG, "M = M_encrypted^d_recipient mod n_recipient = " + m);
-            }
-
-            byte[] decryptedBytes = m.toByteArray();
-            // Strip leading zero byte if present (BigInteger.toByteArray positive padding)
-            if (decryptedBytes.length > 0 && decryptedBytes[0] == 0) {
-                byte[] tmp = new byte[decryptedBytes.length - 1];
-                System.arraycopy(decryptedBytes, 1, tmp, 0, tmp.length);
-                decryptedBytes = tmp;
-            }
-
-            String plaintext = new String(decryptedBytes, StandardCharsets.UTF_8);
-            Log.d(TAG, "Plaintext = " + plaintext);
-            Log.d(TAG, "==========================================");
-
-            return plaintext;
-        } catch (Exception ex) {
-            Log.e(TAG, "Decryption failed", ex);
-            return "[Decryption failed]";
+            persistKeys();
+        } catch (Exception e) {
+            Log.e(TAG, "Failed persisting consumed prekey", e);
         }
+        return SignalProtocolPrimitives.unb64(pair.privB64);
     }
 
-    /**
-     * Helper decrypt method for backwards compatibility or self-encrypted messages.
-     */
-    public String decrypt(String ciphertextBase64) {
-        return decrypt(ciphertextBase64, getPublicKeyBase64());
-    }
-
-    // ── Streaming File Encryption & Decryption (Google Tink Streaming AEAD) ──
-
-    /**
-     * Generates a 256-bit (32-byte) random symmetric AES key for streaming file encryption.
-     */
     public byte[] generateFileKey() {
-        byte[] key = new byte[32];
-        new SecureRandom().nextBytes(key);
-        return key;
+        return SignalProtocolPrimitives.generateRandomKey32();
     }
 
-    /**
-     * Wraps a 32-byte symmetric AES file key using the participant's RSA public key (Base64 X.509).
-     */
-    public String wrapKeyForUser(byte[] fileKey, String userPublicKeyBase64) throws Exception {
-        byte[] pubBytes = Base64.decode(userPublicKeyBase64, Base64.NO_WRAP);
-        KeyFactory kf = KeyFactory.getInstance(RSA_ALGORITHM);
-        PublicKey pubKey = kf.generatePublic(new X509EncodedKeySpec(pubBytes));
-
-        Cipher cipher = Cipher.getInstance(RSA_TRANSFORMATION);
-        cipher.init(Cipher.ENCRYPT_MODE, pubKey);
-        byte[] encryptedKey = cipher.doFinal(fileKey);
-        return Base64.encodeToString(encryptedKey, Base64.NO_WRAP);
-    }
-
-    /**
-     * Unwraps the encrypted 32-byte symmetric AES file key using this device's RSA private key.
-     */
-    public byte[] unwrapKey(String encryptedKeyBase64) throws Exception {
-        byte[] encryptedBytes = Base64.decode(encryptedKeyBase64, Base64.NO_WRAP);
-        Cipher cipher = Cipher.getInstance(RSA_TRANSFORMATION);
-        cipher.init(Cipher.DECRYPT_MODE, privateKey);
-        return cipher.doFinal(encryptedBytes);
-    }
-
-    /**
-     * Encrypts a file in 64 KB segments using Tink's AesGcmHkdfStreaming to prevent heap exhaustion.
-     */
     public void encryptFile(File inputFile, File outputFile, byte[] fileKey) throws Exception {
-        com.google.crypto.tink.subtle.AesGcmHkdfStreaming streamingAead =
-                new com.google.crypto.tink.subtle.AesGcmHkdfStreaming(
-                        fileKey,
-                        "HmacSha256",
-                        32,
-                        64 * 1024, // 64 KB segment chunks
-                        0
-                );
-
-        byte[] associatedData = new byte[0];
-        try (FileInputStream fis = new FileInputStream(inputFile);
-             FileOutputStream fos = new FileOutputStream(outputFile);
-             OutputStream encStream = streamingAead.newEncryptingStream(fos, associatedData)) {
-
-            byte[] buffer = new byte[16 * 1024];
-            int read;
-            while ((read = fis.read(buffer)) != -1) {
-                encStream.write(buffer, 0, read);
-            }
-        }
+        SignalProtocolPrimitives.encryptFileStreaming(inputFile, outputFile, fileKey);
     }
 
-    /**
-     * Decrypts a ciphertext stream directly to a destination file in 64 KB segments.
-     */
     public void decryptFile(InputStream inputStream, File outputFile, byte[] fileKey) throws Exception {
-        com.google.crypto.tink.subtle.AesGcmHkdfStreaming streamingAead =
-                new com.google.crypto.tink.subtle.AesGcmHkdfStreaming(
-                        fileKey,
-                        "HmacSha256",
-                        32,
-                        64 * 1024, // 64 KB segment chunks
-                        0
-                );
-
-        byte[] associatedData = new byte[0];
-        try (InputStream decStream = streamingAead.newDecryptingStream(inputStream, associatedData);
-             FileOutputStream fos = new FileOutputStream(outputFile)) {
-
-            byte[] buffer = new byte[16 * 1024];
-            int read;
-            while ((read = decStream.read(buffer)) != -1) {
-                fos.write(buffer, 0, read);
-            }
-        }
+        SignalProtocolPrimitives.decryptFileStreaming(inputStream, outputFile, fileKey);
     }
 
-    /**
-     * Post-decryption magic byte verification on the client side.
-     */
     public static String detectMimeTypeByMagicBytes(File file) {
         if (!file.exists() || file.length() < 4) return "application/octet-stream";
         byte[] header = new byte[12];
         try (FileInputStream fis = new FileInputStream(file)) {
             int read = fis.read(header);
             if (read < 4) return "application/octet-stream";
-
-            // JPEG: FF D8 FF
             if ((header[0] & 0xFF) == 0xFF && (header[1] & 0xFF) == 0xD8 && (header[2] & 0xFF) == 0xFF) {
                 return "image/jpeg";
             }
-            // PNG: 89 50 4E 47 0D 0A 1A 0A
             if ((header[0] & 0xFF) == 0x89 && header[1] == 'P' && header[2] == 'N' && header[3] == 'G') {
                 return "image/png";
             }
-            // GIF: 47 49 46 38 ("GIF8")
             if (header[0] == 'G' && header[1] == 'I' && header[2] == 'F' && header[3] == '8') {
                 return "image/gif";
             }
-            // WEBP: "RIFF" .... "WEBP"
             if (header[0] == 'R' && header[1] == 'I' && header[2] == 'F' && header[3] == 'F' &&
                 read >= 12 && header[8] == 'W' && header[9] == 'E' && header[10] == 'B' && header[11] == 'P') {
                 return "image/webp";
             }
-            // PDF: %PDF (25 50 44 46)
             if (header[0] == '%' && header[1] == 'P' && header[2] == 'D' && header[3] == 'F') {
                 return "application/pdf";
             }
-        } catch (Exception e) {
-            Log.e(TAG, "Failed reading magic bytes", e);
-        }
+        } catch (Exception ignored) {}
         return "application/octet-stream";
     }
 }

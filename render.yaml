@@ -1,0 +1,75 @@
+services:
+  - type: web
+    name: cipherlab-chat-prod
+    runtime: docker
+    rootDir: realtime-chat-backend
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: SPRING_PROFILES_ACTIVE
+        value: prod
+      - key: JWT_SECRET
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: cipherlab-prod-db
+          property: connectionString
+      - key: DATABASE_USERNAME
+        fromDatabase:
+          name: cipherlab-prod-db
+          property: user
+      - key: DATABASE_PASSWORD
+        fromDatabase:
+          name: cipherlab-prod-db
+          property: password
+      - key: REDIS_URL
+        fromService:
+          type: redis
+          name: cipherlab-prod-redis
+          property: connectionString
+
+  - type: web
+    name: cipherlab-chat-staging
+    runtime: docker
+    rootDir: realtime-chat-backend
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: SPRING_PROFILES_ACTIVE
+        value: attack-lab
+      - key: JWT_SECRET
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: cipherlab-staging-db
+          property: connectionString
+      - key: DATABASE_USERNAME
+        fromDatabase:
+          name: cipherlab-staging-db
+          property: user
+      - key: DATABASE_PASSWORD
+        fromDatabase:
+          name: cipherlab-staging-db
+          property: password
+      - key: REDIS_URL
+        fromService:
+          type: redis
+          name: cipherlab-staging-redis
+          property: connectionString
+
+  - type: redis
+    name: cipherlab-prod-redis
+    ipAllowList: []
+
+  - type: redis
+    name: cipherlab-staging-redis
+    ipAllowList: []
+
+databases:
+  - name: cipherlab-prod-db
+    databaseName: chatdb
+    user: chatuser
+
+  - name: cipherlab-staging-db
+    databaseName: chatdb_staging
+    user: chatuser

@@ -1,5 +1,6 @@
 package com.example.chatapp.api;
 
+import com.example.chatapp.crypto.RatchetModels.RemoteKeyBundle;
 import com.example.chatapp.models.AcceptRequestPayload;
 import com.example.chatapp.models.AuthRequest;
 import com.example.chatapp.models.AuthResponse;
@@ -10,6 +11,7 @@ import com.example.chatapp.models.MediaFileDto;
 import com.example.chatapp.models.User;
 
 import java.util.List;
+import java.util.Map;
 
 import okhttp3.MultipartBody;
 import okhttp3.RequestBody;
@@ -32,11 +34,20 @@ public interface ApiService {
     @POST("/api/auth/login")
     Call<AuthResponse> login(@Body AuthRequest request);
 
-    @GET("/api/auth/users")
-    Call<List<User>> getUsers();
+    @POST("/api/keys/bundle")
+    Call<Map<String, String>> uploadKeyBundle(@Body Map<String, Object> bundle);
+
+    @GET("/api/keys/bundle/{userId}")
+    Call<RemoteKeyBundle> fetchKeyBundle(@Path("userId") Long userId);
+
+    @GET("/api/keys/prekeys/count")
+    Call<Map<String, Long>> getPreKeyCount();
 
     @GET("/api/messages/{senderId}/{recipientId}")
     Call<List<ChatMessage>> getChatMessages(@Path("senderId") String senderId, @Path("recipientId") String recipientId);
+
+    @GET("/api/messages/sync")
+    Call<List<ChatMessage>> syncMessages(@Query("afterId") long afterId);
 
     // ── File and media transfer endpoints ──────────────────────────────────
 
@@ -46,9 +57,7 @@ public interface ApiService {
             @Part MultipartBody.Part file,
             @Part("recipientId") RequestBody recipientId,
             @Part("fileType") RequestBody fileType,
-            @Part("originalFileName") RequestBody originalFileName,
-            @Part("senderEncryptedAesKey") RequestBody senderEncryptedAesKey,
-            @Part("recipientEncryptedAesKey") RequestBody recipientEncryptedAesKey
+            @Part("originalFileName") RequestBody originalFileName
     );
 
     @GET("/api/files/{id}/metadata")

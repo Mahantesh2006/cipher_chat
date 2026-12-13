@@ -38,13 +38,7 @@ public class MediaFile {
     private Long fileSizeBytes;
 
     @Column(nullable = false, unique = true)
-    private String storageKey; // bare UUID stored in Cloudflare R2 / S3
-
-    @Column(nullable = false, columnDefinition = "TEXT")
-    private String senderEncryptedAesKey;
-
-    @Column(nullable = false, columnDefinition = "TEXT")
-    private String recipientEncryptedAesKey;
+    private String storageKey; // bare UUID stored in Cloudflare R2 / S3 / local storage
 
     @Column(nullable = false)
     private LocalDateTime createdAt;

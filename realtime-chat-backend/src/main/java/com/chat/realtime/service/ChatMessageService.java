@@ -1,17 +1,22 @@
 package com.chat.realtime.service;
 
+import com.chat.realtime.attacklab.AttackLabEventPublisher;
 import com.chat.realtime.dto.ChatMessageDto;
 import com.chat.realtime.model.ChatMessage;
 import com.chat.realtime.repository.ChatMessageRepository;
 import com.chat.realtime.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Optional;
 import java.util.stream.Collectors;
 
 @Service
@@ -25,60 +30,45 @@ public class ChatMessageService {
     private final UserStatusService userStatusService;
     private final TransactionTemplate transactionTemplate;
 
+    @Autowired(required = false)
+    private AttackLabEventPublisher attackLabEventPublisher;
+
     public ChatMessageDto processMessage(ChatMessageDto chatMessageDto) {
         ChatMessage.MessageType type = chatMessageDto.getMessageType() != null
                 ? chatMessageDto.getMessageType()
                 : ChatMessage.MessageType.TEXT;
 
-        // 1. Build entity
         ChatMessage message = ChatMessage.builder()
                 .senderId(chatMessageDto.getSenderId())
                 .recipientId(chatMessageDto.getRecipientId())
                 .content(chatMessageDto.getContent() != null ? chatMessageDto.getContent() : "")
-                .senderContent(chatMessageDto.getSenderContent())
                 .status(ChatMessage.MessageStatus.SENT)
                 .messageType(type)
                 .mediaFileId(chatMessageDto.getMediaFileId())
                 .fileName(chatMessageDto.getFileName())
                 .fileSize(chatMessageDto.getFileSize())
                 .clientMessageId(chatMessageDto.getClientMessageId())
+                .sentAtClientEpochMs(chatMessageDto.getSentAtClientEpochMs())
                 .createdAt(LocalDateTime.now())
                 .build();
 
-        // 2. Persist with idempotency guard outside rollback-only transaction boundary
         ChatMessage savedMessage = saveMessageSafely(message);
 
-        // 3. Map persisted properties back to DTO
-        chatMessageDto.setId(savedMessage.getId());
-        chatMessageDto.setStatus(savedMessage.getStatus());
-        chatMessageDto.setCreatedAt(savedMessage.getCreatedAt());
-        chatMessageDto.setMessageType(savedMessage.getMessageType());
-        chatMessageDto.setMediaFileId(savedMessage.getMediaFileId());
-        chatMessageDto.setFileName(savedMessage.getFileName());
-        chatMessageDto.setFileSize(savedMessage.getFileSize());
+        ChatMessageDto out = toDto(savedMessage);
 
-        // 4. Publish to Redis so recipient node sends to WebSocket
-        redisPublisher.publish(chatMessageDto);
+        redisPublisher.publish(out);
+        if (attackLabEventPublisher != null) {
+            attackLabEventPublisher.publishObservedMessage(out);
+        }
 
-        // 5. Send Push Notification if recipient is offline (FCM)
-        userRepository.findById(chatMessageDto.getRecipientId()).ifPresent(recipient -> {
+        userRepository.findById(out.getRecipientId()).ifPresent(recipient -> {
             boolean isOnline = userStatusService.isUserOnline(recipient.getUsername());
             if (!isOnline) {
-                userRepository.findById(chatMessageDto.getSenderId()).ifPresent(sender -> {
-                    String notificationBody = type == ChatMessage.MessageType.IMAGE
-                            ? "[Image]"
-                            : (type == ChatMessage.MessageType.FILE ? "[File] " + savedMessage.getFileName() : chatMessageDto.getContent());
-
-                    notificationService.sendPushNotification(
-                            recipient.getId().toString(),
-                            sender.getUsername(),
-                            notificationBody
-                    );
-                });
+                notificationService.sendPushNotification(recipient.getId().toString());
             }
         });
 
-        return chatMessageDto;
+        return out;
     }
 
     private ChatMessage saveMessageSafely(ChatMessage message) {
@@ -86,55 +76,67 @@ public class ChatMessageService {
             try {
                 return transactionTemplate.execute(status -> repository.saveAndFlush(message));
             } catch (DataIntegrityViolationException ex) {
-                log.info("Duplicate message detected for senderId={} clientMessageId={}. Loading existing.",
+                log.debug("Duplicate message detected for senderId={} clientMessageId={}",
                         message.getSenderId(), message.getClientMessageId());
                 return repository.findBySenderIdAndClientMessageId(message.getSenderId(), message.getClientMessageId())
                         .orElseThrow(() -> ex);
             }
-        } else {
-            return repository.save(message);
         }
+        return repository.save(message);
     }
-    
-    public void updateMessageStatus(Long messageId, ChatMessage.MessageStatus newStatus) {
-        repository.findById(messageId).ifPresent(message -> {
-            message.setStatus(newStatus);
-            repository.save(message);
 
-            // Publish back to original sender so they see the blue tick / delivered status
-            ChatMessageDto receiptDto = ChatMessageDto.builder()
-                    .id(message.getId())
-                    .senderId(message.getRecipientId()) // The user who is sending the receipt
-                    .recipientId(message.getSenderId()) // The original sender who needs the update
-                    .content(message.getContent())
-                    .status(message.getStatus())
-                    .messageType(message.getMessageType())
-                    .mediaFileId(message.getMediaFileId())
-                    .fileName(message.getFileName())
-                    .fileSize(message.getFileSize())
-                    .createdAt(message.getCreatedAt())
-                    .build();
-            redisPublisher.publish(receiptDto);
-        });
+    public void updateMessageStatus(Long messageId, ChatMessage.MessageStatus newStatus, Long actorUserId) {
+        ChatMessage message = repository.findById(messageId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Message not found"));
+
+        if (!actorUserId.equals(message.getRecipientId())) {
+            log.warn("Unauthorized receipt attempt for messageId={} by userId={}", messageId, actorUserId);
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Only the recipient can acknowledge a message");
+        }
+
+        message.setStatus(newStatus);
+        repository.save(message);
+
+        ChatMessageDto receiptDto = ChatMessageDto.builder()
+                .id(message.getId())
+                .senderId(message.getRecipientId())
+                .recipientId(message.getSenderId())
+                .status(message.getStatus())
+                .messageType(message.getMessageType())
+                .clientMessageId(message.getClientMessageId())
+                .createdAt(message.getCreatedAt())
+                .build();
+        redisPublisher.publish(receiptDto);
     }
 
     public List<ChatMessageDto> getChatHistory(Long user1Id, Long user2Id) {
         return repository.findBySenderIdAndRecipientIdOrRecipientIdAndSenderIdOrderByCreatedAtAsc(
                 user1Id, user2Id, user1Id, user2Id
-        ).stream().map(msg -> ChatMessageDto.builder()
+        ).stream().map(this::toDto).collect(Collectors.toList());
+    }
+
+    public List<ChatMessageDto> getPendingMessagesSince(Long recipientId, Long afterId) {
+        long cursor = afterId != null ? afterId : 0L;
+        return repository.findByRecipientIdAndIdGreaterThanOrderByIdAsc(recipientId, cursor)
+                .stream()
+                .map(this::toDto)
+                .collect(Collectors.toList());
+    }
+
+    private ChatMessageDto toDto(ChatMessage msg) {
+        return ChatMessageDto.builder()
                 .id(msg.getId())
                 .senderId(msg.getSenderId())
                 .recipientId(msg.getRecipientId())
                 .content(msg.getContent())
-                .senderContent(msg.getSenderContent())
                 .status(msg.getStatus())
                 .messageType(msg.getMessageType())
                 .mediaFileId(msg.getMediaFileId())
                 .fileName(msg.getFileName())
                 .fileSize(msg.getFileSize())
                 .clientMessageId(msg.getClientMessageId())
+                .sentAtClientEpochMs(msg.getSentAtClientEpochMs())
                 .createdAt(msg.getCreatedAt())
-                .build()
-        ).collect(Collectors.toList());
+                .build();
     }
 }

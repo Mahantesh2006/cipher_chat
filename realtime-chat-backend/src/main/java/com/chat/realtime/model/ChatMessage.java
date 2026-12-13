@@ -28,9 +28,6 @@ public class ChatMessage {
     @Column(nullable = false, columnDefinition = "TEXT")
     private String content;
 
-    @Column(columnDefinition = "TEXT")
-    private String senderContent;
-
     @Enumerated(EnumType.STRING)
     private MessageStatus status;
 
@@ -45,6 +42,8 @@ public class ChatMessage {
     private Long fileSize;
 
     private String clientMessageId;
+
+    private Long sentAtClientEpochMs;
 
     private LocalDateTime createdAt;
 

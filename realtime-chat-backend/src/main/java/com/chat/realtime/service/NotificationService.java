@@ -7,29 +7,32 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
+/**
+ * Sends privacy-preserving push notifications when a recipient is offline.
+ * Never includes message plaintext, ciphertext, sender preview, or filenames.
+ */
 @Service
 @RequiredArgsConstructor
 @Slf4j
 public class NotificationService {
-    
-    // In a real scenario, you'd fetch the recipient's exact FCM Device token from the database.
-    // For simplicity, we can use Firebase Topics and subscribe the Android client to "user_{id}".
-    public void sendPushNotification(String recipientId, String senderName, String body) {
+
+    public void sendPushNotification(String recipientId) {
         try {
             String userTopic = "user_" + recipientId;
-            
+
             Message message = Message.builder()
                     .setNotification(Notification.builder()
-                            .setTitle("New message from " + senderName)
-                            .setBody(body)
+                            .setTitle("CipherLab Chat")
+                            .setBody("New encrypted message")
                             .build())
+                    .putData("type", "NEW_MESSAGE")
                     .setTopic(userTopic)
                     .build();
 
             String response = FirebaseMessaging.getInstance().send(message);
-            log.info("Successfully sent FCM message: {}", response);
+            log.debug("Sent FCM wake-up notification: {}", response);
         } catch (Exception e) {
-            log.warn("Failed to send push notification to {}: {}", recipientId, e.getMessage());
+            log.debug("FCM push skipped or failed for recipientId={}: {}", recipientId, e.getMessage());
         }
     }
 }

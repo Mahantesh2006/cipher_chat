@@ -3,31 +3,50 @@ package com.example.chatapp.api;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import com.example.chatapp.crypto.KeystoreCryptoBox;
+
+/**
+ * Stores authentication session details with the JWT encrypted at rest
+ * using Android Keystore.
+ */
 public class SessionManager {
-    private static final String PREF_NAME = "ChatAppSession";
-    private static final String KEY_TOKEN = "jwt_token";
+    private static final String PREF_NAME = "CipherLabSession";
+    private static final String KEY_TOKEN = "enc_jwt_token";
     private static final String KEY_USER_ID = "user_id";
     private static final String KEY_USERNAME = "username";
 
     private final SharedPreferences prefs;
+    private final KeystoreCryptoBox cryptoBox;
 
     public SessionManager(Context context) {
-        prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+        prefs = context.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+        cryptoBox = new KeystoreCryptoBox();
     }
 
     public void saveAuthToken(String token) {
-        prefs.edit().putString(KEY_TOKEN, token).apply();
+        try {
+            String enc = cryptoBox.encryptString(token);
+            prefs.edit().putString(KEY_TOKEN, enc).apply();
+        } catch (Exception e) {
+            throw new IllegalStateException("Failed to encrypt auth token", e);
+        }
     }
 
     public String fetchAuthToken() {
-        return prefs.getString(KEY_TOKEN, null);
+        String enc = prefs.getString(KEY_TOKEN, null);
+        if (enc == null) return null;
+        try {
+            return cryptoBox.decryptString(enc);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     public void saveUserDetails(String id, String username) {
         prefs.edit()
-             .putString(KEY_USER_ID, id)
-             .putString(KEY_USERNAME, username)
-             .apply();
+                .putString(KEY_USER_ID, id)
+                .putString(KEY_USERNAME, username)
+                .apply();
     }
 
     public String getUserId() {

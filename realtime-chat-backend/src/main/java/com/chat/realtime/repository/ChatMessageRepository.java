@@ -12,5 +12,7 @@ public interface ChatMessageRepository extends JpaRepository<ChatMessage, Long> 
             Long recipientId2, Long senderId2
     );
 
+    List<ChatMessage> findByRecipientIdAndIdGreaterThanOrderByIdAsc(Long recipientId, Long afterId);
+
     Optional<ChatMessage> findBySenderIdAndClientMessageId(Long senderId, String clientMessageId);
 }

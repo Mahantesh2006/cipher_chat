@@ -18,12 +18,8 @@ public class RedisMessageSubscriber {
     public void onMessage(String message, String pattern) {
         try {
             ChatMessageDto chatMessage = objectMapper.readValue(message, ChatMessageDto.class);
-            log.info("Received message from Redis topic: {}", chatMessage.getContent());
-            
-            // By default, Spring intercepts any destination starting with "/user/" and tries to 
-            // resolve it to a specific authenticated session. Since Android clients don't authenticate 
-            // the WebSocket (no Principal), it silently drops those messages.
-            // Bypassing it entirely by using a standard /topic route.
+            log.debug("Dispatching messageId={} to recipientId={}", chatMessage.getId(), chatMessage.getRecipientId());
+
             messagingTemplate.convertAndSend(
                     "/topic/messages/" + chatMessage.getRecipientId(),
                     chatMessage

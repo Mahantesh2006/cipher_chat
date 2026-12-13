@@ -51,8 +51,12 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.code.gson:gson:2.11.0")
 
-    // Google Tink for Streaming AEAD (stream-based chunked file encryption/decryption)
+    // Google Tink for X25519, Ed25519, HKDF, AES-256-GCM, and Streaming AEAD
     implementation("com.google.crypto.tink:tink-android:1.14.0")
+
+    // ZXing for Safety Number QR code generation & scanning
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    implementation("com.google.zxing:core:3.5.3")
 
     // Glide for image loading
     implementation("com.github.bumptech.glide:glide:4.16.0")

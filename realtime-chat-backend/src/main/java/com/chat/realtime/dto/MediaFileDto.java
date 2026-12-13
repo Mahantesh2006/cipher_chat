@@ -19,6 +19,5 @@ public class MediaFileDto {
     private String originalFileName;
     private String fileType;
     private Long fileSizeBytes;
-    private String encryptedAesKey;
     private LocalDateTime createdAt;
 }

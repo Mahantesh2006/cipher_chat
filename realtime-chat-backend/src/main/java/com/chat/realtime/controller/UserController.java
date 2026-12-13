@@ -9,38 +9,32 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
-import java.util.List;
-import java.util.stream.Collectors;
+import java.util.Map;
 
 @RestController
-@RequestMapping("/api/auth")
 @RequiredArgsConstructor
 public class UserController {
     private final UserService userService;
     private final UserRepository userRepository;
     private final JwtUtil jwtUtil;
 
-    @PostMapping("/register")
+    @GetMapping("/api/health")
+    public ResponseEntity<Map<String, String>> health() {
+        return ResponseEntity.ok(Map.of("status", "ok", "service", "cipherlab-chat"));
+    }
+
+    @PostMapping("/api/auth/register")
     public ResponseEntity<UserDto> register(@RequestBody AuthRequest request) {
         User user = userService.register(request.getUsername(), request.getPassword());
         String token = jwtUtil.generateToken(user.getUsername());
         return ResponseEntity.ok(new UserDto(user.getId(), user.getUsername(), token));
     }
 
-    @PostMapping("/login")
+    @PostMapping("/api/auth/login")
     public ResponseEntity<UserDto> login(@RequestBody AuthRequest request) {
         User user = userService.login(request.getUsername(), request.getPassword());
         String token = jwtUtil.generateToken(user.getUsername());
         return ResponseEntity.ok(new UserDto(user.getId(), user.getUsername(), token));
-    }
-
-    @GetMapping("/users")
-    public ResponseEntity<List<UserDto>> getUsers() {
-        List<UserDto> users = userRepository.findAll()
-                .stream()
-                .map(u -> new UserDto(u.getId(), u.getUsername(), null))
-                .collect(Collectors.toList());
-        return ResponseEntity.ok(users);
     }
 
     @Data

@@ -5,25 +5,25 @@ public class ChatMessage {
     private Long senderId;
     private Long recipientId;
     private String content;
-    private String senderContent;
     private String status;
     private String messageType; // "TEXT", "IMAGE", "FILE"
     private String mediaFileId;
     private String fileName;
     private Long fileSize;
     private String clientMessageId;
-    private String createdAt; // backend sends LocalDateTime as ISO string
+    private Long sentAtClientEpochMs;
+    private String createdAt;
 
-    // Local transient state for decrypted file path on device
+    // Local transient state for decrypted file path and latency on device
     private transient String localFilePath;
     private transient boolean isUploading;
     private transient boolean uploadFailed;
+    private transient long latencyMs = -1;
 
     public ChatMessage() {
         this.messageType = "TEXT";
     }
 
-    // Convenience constructor for text messages
     public ChatMessage(String senderId, String recipientId, String content) {
         this.senderId = Long.parseLong(senderId);
         this.recipientId = Long.parseLong(recipientId);
@@ -61,9 +61,6 @@ public class ChatMessage {
     public String getCreatedAt() { return createdAt; }
     public void setCreatedAt(String createdAt) { this.createdAt = createdAt; }
 
-    public String getSenderContent() { return senderContent; }
-    public void setSenderContent(String senderContent) { this.senderContent = senderContent; }
-
     public String getMessageType() { return messageType; }
     public void setMessageType(String messageType) { this.messageType = messageType; }
 
@@ -79,6 +76,9 @@ public class ChatMessage {
     public String getClientMessageId() { return clientMessageId; }
     public void setClientMessageId(String clientMessageId) { this.clientMessageId = clientMessageId; }
 
+    public Long getSentAtClientEpochMs() { return sentAtClientEpochMs; }
+    public void setSentAtClientEpochMs(Long sentAtClientEpochMs) { this.sentAtClientEpochMs = sentAtClientEpochMs; }
+
     public String getLocalFilePath() { return localFilePath; }
     public void setLocalFilePath(String localFilePath) { this.localFilePath = localFilePath; }
 
@@ -87,4 +87,7 @@ public class ChatMessage {
 
     public boolean isUploadFailed() { return uploadFailed; }
     public void setUploadFailed(boolean uploadFailed) { this.uploadFailed = uploadFailed; }
+
+    public long getLatencyMs() { return latencyMs; }
+    public void setLatencyMs(long latencyMs) { this.latencyMs = latencyMs; }
 }

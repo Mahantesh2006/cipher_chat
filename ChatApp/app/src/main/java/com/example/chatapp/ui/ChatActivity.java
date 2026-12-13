@@ -8,8 +8,10 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.OpenableColumns;
-import android.text.InputFilter;
-import android.util.Log;
+import android.text.Editable;
+import android.text.TextWatcher;
+import android.view.Menu;
+import android.view.MenuItem;
 import android.widget.Toast;
 
 import androidx.activity.result.ActivityResultLauncher;
@@ -23,37 +25,45 @@ import com.example.chatapp.api.ApiService;
 import com.example.chatapp.api.CryptoManager;
 import com.example.chatapp.api.SessionManager;
 import com.example.chatapp.api.WebSocketManager;
+import com.example.chatapp.crypto.RatchetModels.FilePayload;
+import com.example.chatapp.crypto.RatchetModels.RemoteKeyBundle;
+import com.example.chatapp.crypto.SignalProtocolPrimitives;
 import com.example.chatapp.databinding.ActivityChatBinding;
 import com.example.chatapp.models.ChatMessage;
 import com.example.chatapp.models.MediaFileDto;
+import com.example.chatapp.storage.LocalMessageStore;
 import com.google.gson.Gson;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
-import java.util.ArrayList;
+import java.security.MessageDigest;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import okhttp3.MediaType;
 import okhttp3.MultipartBody;
 import okhttp3.RequestBody;
 import okhttp3.ResponseBody;
-import retrofit2.Call;
-import retrofit2.Callback;
 import retrofit2.Response;
 
-public class ChatActivity extends AppCompatActivity implements WebSocketManager.MessageListener, ChatAdapter.OnMediaClickListener {
+public class ChatActivity extends AppCompatActivity implements
+        WebSocketManager.MessageListener,
+        WebSocketManager.TypingListener,
+        WebSocketManager.StatusListener,
+        ChatAdapter.OnMediaClickListener {
 
-    private static final String TAG = "ChatActivity";
     private static final long MAX_FILE_SIZE = 25L * 1024 * 1024; // 25 MB
 
     private ActivityChatBinding binding;
     private ChatAdapter chatAdapter;
     private String recipientId;
+    private long recipientIdLong;
+    private long selfIdLong;
     private String recipientUsername;
-    private String recipientPublicKey;
     private String currentUserId;
 
     private ApiService apiService;
@@ -61,9 +71,17 @@ public class ChatActivity extends AppCompatActivity implements WebSocketManager.
     private CryptoManager cryptoManager;
     private Gson gson;
     private Handler mainHandler;
+    private final ExecutorService bgExecutor = Executors.newSingleThreadExecutor();
 
     private boolean isPickingImage = false;
     private ActivityResultLauncher<String> filePickerLauncher;
+    private boolean isTypingSent = false;
+    private final Runnable stopTypingRunnable = () -> {
+        isTypingSent = false;
+        WebSocketManager.getInstance().sendTyping(recipientIdLong, false);
+    };
+    private String presenceLabel = "E2EE Active";
+    private long lastMeasuredLatencyMs = -1;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -73,7 +91,7 @@ public class ChatActivity extends AppCompatActivity implements WebSocketManager.
 
         recipientId = getIntent().getStringExtra("RECIPIENT_ID");
         recipientUsername = getIntent().getStringExtra("RECIPIENT_USERNAME");
-        recipientPublicKey = getIntent().getStringExtra("RECIPIENT_PUBLIC_KEY");
+        recipientIdLong = Long.parseLong(recipientId);
 
         setSupportActionBar(binding.toolbar);
         if (getSupportActionBar() != null) {
@@ -84,21 +102,91 @@ public class ChatActivity extends AppCompatActivity implements WebSocketManager.
 
         sessionManager = new SessionManager(this);
         currentUserId = sessionManager.getUserId();
+        selfIdLong = Long.parseLong(currentUserId);
         apiService = ApiClient.getApiService(this);
         cryptoManager = new CryptoManager(this);
         gson = new Gson();
         mainHandler = new Handler(Looper.getMainLooper());
 
-        binding.etMessage.setFilters(new InputFilter[]{new InputFilter.LengthFilter(200)});
-
         setupRecyclerView();
         setupFilePicker();
-        fetchChatHistory();
-        setupWebSocket();
+        setupTypingWatcher();
+        loadLocalHistory();
+        checkKeyChangeWarning();
+
+        WebSocketManager.getInstance().connect(this);
         WebSocketManager.getInstance().registerMessageListener(this);
+        WebSocketManager.getInstance().registerTypingListener(this);
+        WebSocketManager.getInstance().registerStatusListener(this);
 
         binding.btnSend.setOnClickListener(v -> sendMessage());
         binding.btnAttach.setOnClickListener(v -> showAttachmentOptions());
+    }
+
+    @Override
+    public boolean onCreateOptionsMenu(Menu menu) {
+        menu.add(0, 101, 0, "Verify Safety Number");
+        return true;
+    }
+
+    @Override
+    public boolean onOptionsItemSelected(MenuItem item) {
+        if (item.getItemId() == 101) {
+            Intent intent = new Intent(this, SafetyNumberActivity.class);
+            intent.putExtra("PEER_ID", recipientId);
+            intent.putExtra("PEER_USERNAME", recipientUsername);
+            startActivity(intent);
+            return true;
+        }
+        return super.onOptionsItemSelected(item);
+    }
+
+    private void checkKeyChangeWarning() {
+        LocalMessageStore.PeerKeyRecord rec = cryptoManager.getMessageStore().getPeerKey(recipientIdLong);
+        if (rec != null && rec.keyChangedWarning) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Security Key Changed")
+                    .setMessage(recipientUsername + "'s identity key has changed. Verify their Safety Number before trusting new messages.")
+                    .setPositiveButton("Verify Now", (d, w) -> {
+                        Intent intent = new Intent(this, SafetyNumberActivity.class);
+                        intent.putExtra("PEER_ID", recipientId);
+                        intent.putExtra("PEER_USERNAME", recipientUsername);
+                        startActivity(intent);
+                    })
+                    .setNegativeButton("Later", null)
+                    .show();
+        }
+        updateSubtitle(false);
+    }
+
+    private void updateSubtitle(boolean peerTyping) {
+        if (getSupportActionBar() == null) return;
+        if (peerTyping) {
+            getSupportActionBar().setSubtitle("typing...");
+            return;
+        }
+        StringBuilder sb = new StringBuilder(presenceLabel);
+        if (lastMeasuredLatencyMs >= 0) {
+            sb.append(" • ").append(lastMeasuredLatencyMs).append(" ms");
+        }
+        getSupportActionBar().setSubtitle(sb.toString());
+    }
+
+    private void setupTypingWatcher() {
+        binding.etMessage.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                if (s != null && s.length() > 0) {
+                    if (!isTypingSent) {
+                        isTypingSent = true;
+                        WebSocketManager.getInstance().sendTyping(recipientIdLong, true);
+                    }
+                    mainHandler.removeCallbacks(stopTypingRunnable);
+                    mainHandler.postDelayed(stopTypingRunnable, 1500);
+                }
+            }
+            @Override public void afterTextChanged(Editable s) {}
+        });
     }
 
     private void setupRecyclerView() {
@@ -121,23 +209,85 @@ public class ChatActivity extends AppCompatActivity implements WebSocketManager.
         );
     }
 
-    private void showAttachmentOptions() {
-        if (recipientPublicKey == null || recipientPublicKey.isEmpty()) {
-            Toast.makeText(this, "Recipient public key not available. Cannot encrypt.", Toast.LENGTH_SHORT).show();
-            return;
+    private void loadLocalHistory() {
+        List<ChatMessage> history = cryptoManager.getMessageStore().getMessagesForPeer(recipientIdLong);
+        for (ChatMessage m : history) {
+            if (!m.isText() && m.getLocalFilePath() == null && m.getContent() != null) {
+                try {
+                    FilePayload fp = gson.fromJson(m.getContent(), FilePayload.class);
+                    if (fp != null && fp.fileName != null) {
+                        m.setFileName(fp.fileName);
+                        m.setFileSize(fp.fileSize);
+                        m.setMediaFileId(fp.mediaFileId);
+                    }
+                } catch (Exception ignored) {}
+            }
+            if (m.getSenderId() != null && m.getSenderId() == recipientIdLong && !"READ".equals(m.getStatus()) && m.getId() != null) {
+                WebSocketManager.getInstance().sendReceipt(m.getId(), "READ");
+            }
+        }
+        chatAdapter.setMessages(history);
+        if (!history.isEmpty()) {
+            binding.rvMessages.scrollToPosition(history.size() - 1);
+        }
+    }
+
+    private void ensureSessionReady() throws Exception {
+        if (cryptoManager.hasSession(recipientIdLong)) return;
+        Response<RemoteKeyBundle> resp = apiService.fetchKeyBundle(recipientIdLong).execute();
+        if (!resp.isSuccessful() || resp.body() == null) {
+            throw new IllegalStateException("Recipient has not published an X3DH key bundle (" + resp.code() + ")");
+        }
+        cryptoManager.initSessionWithBundle(resp.body());
+    }
+
+    private void sendMessage() {
+        String content = binding.etMessage.getText().toString().trim();
+        if (content.isEmpty()) return;
+
+        binding.etMessage.setText("");
+        mainHandler.removeCallbacks(stopTypingRunnable);
+        if (isTypingSent) {
+            isTypingSent = false;
+            WebSocketManager.getInstance().sendTyping(recipientIdLong, false);
         }
 
+        String clientMessageId = UUID.randomUUID().toString();
+        long sentEpoch = System.currentTimeMillis();
+
+        ChatMessage localDisplay = new ChatMessage(currentUserId, recipientId, content);
+        localDisplay.setClientMessageId(clientMessageId);
+        localDisplay.setStatus("SENT");
+        localDisplay.setSentAtClientEpochMs(sentEpoch);
+        chatAdapter.addMessage(localDisplay);
+        binding.rvMessages.scrollToPosition(chatAdapter.getItemCount() - 1);
+
+        bgExecutor.execute(() -> {
+            try {
+                ensureSessionReady();
+                String encryptedEnvelope = cryptoManager.encryptForPeer(selfIdLong, recipientIdLong, content);
+                cryptoManager.getMessageStore().saveMessage(recipientIdLong, localDisplay);
+
+                ChatMessage wireMsg = new ChatMessage(currentUserId, recipientId, encryptedEnvelope);
+                wireMsg.setClientMessageId(clientMessageId);
+                wireMsg.setMessageType("TEXT");
+                wireMsg.setSentAtClientEpochMs(sentEpoch);
+
+                WebSocketManager.getInstance().send("/app/chat", gson.toJson(wireMsg));
+            } catch (Exception e) {
+                mainHandler.post(() -> Toast.makeText(
+                        ChatActivity.this, "Encrypt/send failed: " + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        });
+    }
+
+    private void showAttachmentOptions() {
         String[] options = {"Photo / Image", "Document / File"};
         new AlertDialog.Builder(this)
-                .setTitle("Attach")
+                .setTitle("Attach Encrypted File")
                 .setItems(options, (dialog, which) -> {
-                    if (which == 0) {
-                        isPickingImage = true;
-                        filePickerLauncher.launch("image/*");
-                    } else {
-                        isPickingImage = false;
-                        filePickerLauncher.launch("*/*");
-                    }
+                    isPickingImage = (which == 0);
+                    filePickerLauncher.launch(isPickingImage ? "image/*" : "*/*");
                 })
                 .show();
     }
@@ -153,9 +303,7 @@ public class ChatActivity extends AppCompatActivity implements WebSocketManager.
                 if (nameIdx != -1) fileName = cursor.getString(nameIdx);
                 if (sizeIdx != -1) fileSize = cursor.getLong(sizeIdx);
             }
-        } catch (Exception e) {
-            Log.e(TAG, "Error resolving file details", e);
-        }
+        } catch (Exception ignored) {}
 
         if (fileSize > MAX_FILE_SIZE) {
             Toast.makeText(this, "File exceeds 25 MB limit", Toast.LENGTH_LONG).show();
@@ -166,210 +314,135 @@ public class ChatActivity extends AppCompatActivity implements WebSocketManager.
         final long finalFileSize = fileSize;
         final String fileType = isImage ? "IMAGE" : "FILE";
         final String clientMessageId = UUID.randomUUID().toString();
+        final long sentEpoch = System.currentTimeMillis();
 
-        // 1. Instantly create and display optimistic message with rotating progress bar
         ChatMessage optimisticMsg = new ChatMessage(currentUserId, recipientId, isImage ? "[Image]" : "[File]");
         optimisticMsg.setMessageType(fileType);
         optimisticMsg.setFileName(finalFileName);
         optimisticMsg.setFileSize(finalFileSize);
         optimisticMsg.setClientMessageId(clientMessageId);
+        optimisticMsg.setSentAtClientEpochMs(sentEpoch);
         optimisticMsg.setUploading(true);
 
         chatAdapter.addMessage(optimisticMsg);
         binding.rvMessages.scrollToPosition(chatAdapter.getItemCount() - 1);
 
-        Executors.newSingleThreadExecutor().execute(() -> {
+        bgExecutor.execute(() -> {
+            File cipherFile = null;
             try {
-                // 2. Copy URI to temporary plain file
+                ensureSessionReady();
+
                 File cacheDir = getCacheDir();
-                File plainFile = new File(cacheDir, "plain_" + UUID.randomUUID().toString() + "_" + finalFileName);
+                File plainFile = new File(cacheDir, "plain_" + UUID.randomUUID() + "_" + finalFileName);
+                MessageDigest sha = MessageDigest.getInstance("SHA-256");
                 try (InputStream in = getContentResolver().openInputStream(uri);
                      FileOutputStream out = new FileOutputStream(plainFile)) {
                     byte[] buffer = new byte[16 * 1024];
                     int read;
                     while ((read = in.read(buffer)) != -1) {
+                        sha.update(buffer, 0, read);
                         out.write(buffer, 0, read);
                     }
                 }
+                String sha256B64 = SignalProtocolPrimitives.b64(sha.digest());
 
-                // If image, attach local path so preview renders under spinner immediately
                 if (isImage) {
                     optimisticMsg.setLocalFilePath(plainFile.getAbsolutePath());
                     mainHandler.post(() -> chatAdapter.updateMessage(optimisticMsg));
                 }
 
-                // 3. Generate random 256-bit AES file key
                 byte[] fileKey = cryptoManager.generateFileKey();
-
-                // 4. Wrap file key for recipient and sender with RSA
-                String recipientEncAesKey = cryptoManager.wrapKeyForUser(fileKey, recipientPublicKey);
-                String senderEncAesKey = cryptoManager.wrapKeyForUser(fileKey, cryptoManager.getPublicKeyBase64());
-
-                // 5. Stream-encrypt plainFile to cipherFile using Tink
-                File cipherFile = new File(cacheDir, "enc_" + UUID.randomUUID().toString());
+                cipherFile = new File(cacheDir, "enc_" + UUID.randomUUID());
                 cryptoManager.encryptFile(plainFile, cipherFile, fileKey);
 
-                // 6. Upload ciphertext to backend
-                RequestBody fileBody = RequestBody.create(
-                        MediaType.parse("application/octet-stream"), cipherFile);
-                MultipartBody.Part filePart = MultipartBody.Part.createFormData(
-                        "file", "ciphertext.enc", fileBody);
-
+                RequestBody fileBody = RequestBody.create(MediaType.parse("application/octet-stream"), cipherFile);
+                MultipartBody.Part filePart = MultipartBody.Part.createFormData("file", "ciphertext.enc", fileBody);
                 RequestBody recipientIdPart = RequestBody.create(MediaType.parse("text/plain"), recipientId);
                 RequestBody fileTypePart = RequestBody.create(MediaType.parse("text/plain"), fileType);
-                RequestBody originalFileNamePart = RequestBody.create(MediaType.parse("text/plain"), finalFileName);
-                RequestBody senderKeyPart = RequestBody.create(MediaType.parse("text/plain"), senderEncAesKey);
-                RequestBody recipientKeyPart = RequestBody.create(MediaType.parse("text/plain"), recipientEncAesKey);
+                RequestBody originalNamePart = RequestBody.create(MediaType.parse("text/plain"), "encrypted.bin");
 
-                Call<MediaFileDto> call = apiService.uploadFile(
-                        filePart,
-                        recipientIdPart,
-                        fileTypePart,
-                        originalFileNamePart,
-                        senderKeyPart,
-                        recipientKeyPart
-                );
+                Response<MediaFileDto> response = apiService.uploadFile(
+                        filePart, recipientIdPart, fileTypePart, originalNamePart).execute();
 
-                Response<MediaFileDto> response = call.execute();
-                if (response.isSuccessful() && response.body() != null) {
-                    MediaFileDto uploaded = response.body();
-                    String mediaFileId = uploaded.getId();
-
-                    // 7. Update message: clear uploading state and assign mediaFileId
-                    optimisticMsg.setMediaFileId(mediaFileId);
-                    optimisticMsg.setLocalFilePath(plainFile.getAbsolutePath());
-                    optimisticMsg.setUploading(false);
-
-                    // 8. Send STOMP chat message referencing mediaFileId
-                    String json = gson.toJson(optimisticMsg);
-                    WebSocketManager.getInstance().send("/app/chat", json);
-
-                    // 9. Update UI: dismiss rotating progress bar!
-                    mainHandler.post(() -> {
-                        chatAdapter.updateMessage(optimisticMsg);
-                    });
-                } else {
-                    optimisticMsg.setUploading(false);
-                    optimisticMsg.setUploadFailed(true);
-                    mainHandler.post(() -> {
-                        chatAdapter.updateMessage(optimisticMsg);
-                        Toast.makeText(ChatActivity.this, "Upload failed: " + response.code(), Toast.LENGTH_SHORT).show();
-                    });
+                if (!response.isSuccessful() || response.body() == null) {
+                    throw new RuntimeException("Upload failed: " + response.code());
                 }
 
-                // Clean up temporary cipher file
-                if (cipherFile.exists()) cipherFile.delete();
+                String mediaFileId = response.body().getId();
 
+                // Put the random fileKey & real metadata INSIDE the Double-Ratchet-encrypted message
+                FilePayload fp = new FilePayload();
+                fp.mediaFileId = mediaFileId;
+                fp.fileKeyB64 = SignalProtocolPrimitives.b64(fileKey);
+                fp.fileName = finalFileName;
+                fp.fileSize = finalFileSize;
+                fp.mimeType = CryptoManager.detectMimeTypeByMagicBytes(plainFile);
+                fp.sha256B64 = sha256B64;
+                SignalProtocolPrimitives.zeroize(fileKey);
+
+                String fpJson = gson.toJson(fp);
+                String encryptedEnvelope = cryptoManager.encryptForPeer(selfIdLong, recipientIdLong, fpJson);
+
+                optimisticMsg.setMediaFileId(mediaFileId);
+                optimisticMsg.setLocalFilePath(plainFile.getAbsolutePath());
+                optimisticMsg.setUploading(false);
+                optimisticMsg.setContent(fpJson);
+                cryptoManager.getMessageStore().saveMessage(recipientIdLong, optimisticMsg);
+
+                ChatMessage wireMsg = new ChatMessage(currentUserId, recipientId, encryptedEnvelope);
+                wireMsg.setMessageType(fileType);
+                wireMsg.setMediaFileId(mediaFileId);
+                wireMsg.setFileSize(finalFileSize);
+                wireMsg.setClientMessageId(clientMessageId);
+                wireMsg.setSentAtClientEpochMs(sentEpoch);
+                WebSocketManager.getInstance().send("/app/chat", gson.toJson(wireMsg));
+
+                mainHandler.post(() -> chatAdapter.updateMessage(optimisticMsg));
             } catch (Exception e) {
-                Log.e(TAG, "File encryption/upload failed", e);
                 optimisticMsg.setUploading(false);
                 optimisticMsg.setUploadFailed(true);
                 mainHandler.post(() -> {
                     chatAdapter.updateMessage(optimisticMsg);
                     Toast.makeText(ChatActivity.this, "Transfer failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
                 });
-            }
-        });
-    }
-
-    private void fetchChatHistory() {
-        apiService.getChatMessages(currentUserId, recipientId).enqueue(new Callback<List<ChatMessage>>() {
-            @Override
-            public void onResponse(Call<List<ChatMessage>> call, Response<List<ChatMessage>> response) {
-                if (response.isSuccessful() && response.body() != null) {
-                    List<ChatMessage> decryptedMessages = new ArrayList<>();
-                    for (ChatMessage msg : response.body()) {
-                        try {
-                            if (msg.isText()) {
-                                if (msg.getSenderId() != null && msg.getSenderId().equals(Long.parseLong(currentUserId))) {
-                                    if (msg.getSenderContent() != null && !msg.getSenderContent().isEmpty()) {
-                                        String decrypted = cryptoManager.decrypt(msg.getSenderContent(), cryptoManager.getPublicKeyBase64());
-                                        msg.setContent(decrypted);
-                                    }
-                                } else {
-                                    if (msg.getContent() != null && !msg.getContent().isEmpty()) {
-                                        String decrypted = cryptoManager.decrypt(msg.getContent(), recipientPublicKey);
-                                        msg.setContent(decrypted);
-                                    }
-                                }
-                            } else {
-                                // For images/files, check if already downloaded in cache
-                                File cached = getLocalCachedFile(msg.getMediaFileId(), msg.getFileName());
-                                if (cached.exists()) {
-                                    msg.setLocalFilePath(cached.getAbsolutePath());
-                                }
-                            }
-                        } catch (Exception e) {
-                            Log.e(TAG, "Failed to decrypt message", e);
-                            msg.setContent("[Encrypted message]");
-                        }
-                        decryptedMessages.add(msg);
-                    }
-                    chatAdapter.setMessages(decryptedMessages);
-                    binding.rvMessages.scrollToPosition(chatAdapter.getItemCount() - 1);
+            } finally {
+                if (cipherFile != null && cipherFile.exists()) {
+                    cipherFile.delete();
                 }
             }
-
-            @Override
-            public void onFailure(Call<List<ChatMessage>> call, Throwable t) {
-                Toast.makeText(ChatActivity.this, "Failed to load history", Toast.LENGTH_SHORT).show();
-            }
         });
-    }
-
-    private void setupWebSocket() {
-        WebSocketManager.getInstance().connect(this);
-    }
-
-    private void sendMessage() {
-        String content = binding.etMessage.getText().toString().trim();
-        if (content.isEmpty()) return;
-
-        if (recipientPublicKey == null || recipientPublicKey.isEmpty()) {
-            Toast.makeText(this, "Cannot encrypt: recipient public key not available", Toast.LENGTH_SHORT).show();
-            return;
-        }
-
-        String encryptedForRecipient = cryptoManager.encrypt(content, recipientPublicKey);
-        String encryptedForSender = cryptoManager.encrypt(content, cryptoManager.getPublicKeyBase64());
-
-        if (encryptedForRecipient == null || encryptedForSender == null) {
-            Toast.makeText(this, "Encryption failed. Message may be too long.", Toast.LENGTH_SHORT).show();
-            return;
-        }
-
-        String clientMessageId = UUID.randomUUID().toString();
-        ChatMessage message = new ChatMessage(currentUserId, recipientId, encryptedForRecipient);
-        message.setSenderContent(encryptedForSender);
-        message.setClientMessageId(clientMessageId);
-        message.setMessageType("TEXT");
-
-        String json = gson.toJson(message);
-        WebSocketManager.getInstance().send("/app/chat", json);
-        binding.etMessage.setText("");
-
-        ChatMessage displayMessage = new ChatMessage(currentUserId, recipientId, content);
-        displayMessage.setClientMessageId(clientMessageId);
-        chatAdapter.addMessage(displayMessage);
-        binding.rvMessages.scrollToPosition(chatAdapter.getItemCount() - 1);
     }
 
     @Override
     public void onMessageReceived(ChatMessage msg) {
-        if (msg.getSenderId() != null && msg.getSenderId().equals(Long.parseLong(recipientId))) {
-            if (msg.isText()) {
+        if (msg == null) return;
+
+        // Status/receipt update for one of our sent messages
+        if (msg.getContent() == null && msg.getStatus() != null) {
+            chatAdapter.notifyDataSetChanged();
+            return;
+        }
+
+        if (msg.getSenderId() != null && msg.getSenderId() == recipientIdLong) {
+            if (msg.getLatencyMs() >= 0) {
+                lastMeasuredLatencyMs = msg.getLatencyMs();
+                updateSubtitle(false);
+            }
+            if (!msg.isText() && msg.getContent() != null) {
                 try {
-                    String decrypted = cryptoManager.decrypt(msg.getContent(), recipientPublicKey);
-                    msg.setContent(decrypted);
-                } catch (Exception e) {
-                    Log.e(TAG, "Failed to decrypt incoming message", e);
-                    msg.setContent("[Decryption failed]");
-                }
-            } else {
-                // If it's an image, auto-download in background
-                if (msg.isImage()) {
-                    downloadAndDecryptMedia(msg);
-                }
+                    FilePayload fp = gson.fromJson(msg.getContent(), FilePayload.class);
+                    if (fp != null) {
+                        msg.setFileName(fp.fileName);
+                        msg.setFileSize(fp.fileSize);
+                        msg.setMediaFileId(fp.mediaFileId);
+                        if (msg.isImage()) {
+                            downloadAndDecryptMedia(msg, fp);
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+            if (msg.getId() != null) {
+                WebSocketManager.getInstance().sendReceipt(msg.getId(), "READ");
             }
             chatAdapter.addMessage(msg);
             binding.rvMessages.scrollToPosition(chatAdapter.getItemCount() - 1);
@@ -377,63 +450,80 @@ public class ChatActivity extends AppCompatActivity implements WebSocketManager.
     }
 
     @Override
-    public void onMediaClick(ChatMessage message) {
-        if (message.getLocalFilePath() != null && new File(message.getLocalFilePath()).exists()) {
-            openFile(new File(message.getLocalFilePath()), message.getFileName());
-        } else {
-            downloadAndDecryptMedia(message);
+    public void onTypingUpdated(Long senderId, boolean typing) {
+        if (senderId != null && senderId == recipientIdLong) {
+            updateSubtitle(typing);
         }
     }
 
-    private void downloadAndDecryptMedia(ChatMessage message) {
-        if (message.getMediaFileId() == null) return;
+    @Override
+    public void onStatusUpdated(Long userId, String status) {
+        if (userId != null && userId == recipientIdLong) {
+            presenceLabel = "ONLINE".equalsIgnoreCase(status) ? "Online" : "Offline";
+            updateSubtitle(false);
+        }
+    }
 
-        Toast.makeText(this, "Downloading and decrypting...", Toast.LENGTH_SHORT).show();
+    @Override
+    public void onMediaClick(ChatMessage message) {
+        if (message.getLocalFilePath() != null && new File(message.getLocalFilePath()).exists()) {
+            openFile(new File(message.getLocalFilePath()), message.getFileName());
+            return;
+        }
+        try {
+            FilePayload fp = gson.fromJson(message.getContent(), FilePayload.class);
+            if (fp != null) {
+                downloadAndDecryptMedia(message, fp);
+            }
+        } catch (Exception e) {
+            Toast.makeText(this, "Missing encrypted file key", Toast.LENGTH_SHORT).show();
+        }
+    }
 
-        Executors.newSingleThreadExecutor().execute(() -> {
+    private void downloadAndDecryptMedia(ChatMessage message, FilePayload fp) {
+        if (fp == null || fp.mediaFileId == null || fp.fileKeyB64 == null) return;
+        Toast.makeText(this, "Downloading & decrypting...", Toast.LENGTH_SHORT).show();
+
+        bgExecutor.execute(() -> {
             try {
-                // 1. Fetch metadata to get wrapped AES key
-                Response<MediaFileDto> metaResp = apiService.getFileMetadata(message.getMediaFileId()).execute();
-                if (!metaResp.isSuccessful() || metaResp.body() == null) {
-                    throw new RuntimeException("Failed to get file metadata: " + metaResp.code());
-                }
-
-                MediaFileDto metadata = metaResp.body();
-                String encryptedAesKey = metadata.getEncryptedAesKey();
-
-                // 2. Unwrap 32-byte AES file key with device RSA private key
-                byte[] fileKey = cryptoManager.unwrapKey(encryptedAesKey);
-
-                // 3. Download ciphertext stream
-                Response<ResponseBody> downloadResp = apiService.downloadFile(message.getMediaFileId()).execute();
+                byte[] fileKey = SignalProtocolPrimitives.unb64(fp.fileKeyB64);
+                Response<ResponseBody> downloadResp = apiService.downloadFile(fp.mediaFileId).execute();
                 if (!downloadResp.isSuccessful() || downloadResp.body() == null) {
                     throw new RuntimeException("Download failed: " + downloadResp.code());
                 }
 
-                // 4. Stream-decrypt ciphertext to destination file
-                File targetFile = getLocalCachedFile(message.getMediaFileId(), message.getFileName());
+                File targetFile = getLocalCachedFile(fp.mediaFileId, fp.fileName);
                 try (InputStream stream = downloadResp.body().byteStream()) {
                     cryptoManager.decryptFile(stream, targetFile, fileKey);
+                } finally {
+                    SignalProtocolPrimitives.zeroize(fileKey);
                 }
 
-                // 5. Post-decrypt magic bytes validation
-                String mimeType = CryptoManager.detectMimeTypeByMagicBytes(targetFile);
-                Log.d(TAG, "Decrypted file magic bytes detected MIME: " + mimeType);
+                // Verify SHA-256 integrity if provided
+                if (fp.sha256B64 != null) {
+                    MessageDigest sha = MessageDigest.getInstance("SHA-256");
+                    try (FileInputStream fis = new FileInputStream(targetFile)) {
+                        byte[] buf = new byte[16 * 1024];
+                        int r;
+                        while ((r = fis.read(buf)) != -1) sha.update(buf, 0, r);
+                    }
+                    String actualHash = SignalProtocolPrimitives.b64(sha.digest());
+                    if (!fp.sha256B64.equals(actualHash)) {
+                        targetFile.delete();
+                        throw new SecurityException("File SHA-256 integrity check failed!");
+                    }
+                }
 
-                // 6. Update message model and notify adapter
                 message.setLocalFilePath(targetFile.getAbsolutePath());
                 mainHandler.post(() -> {
                     chatAdapter.updateMessage(message);
-                    Toast.makeText(ChatActivity.this, "Decrypted successfully", Toast.LENGTH_SHORT).show();
                     if (!message.isImage()) {
-                        openFile(targetFile, message.getFileName());
+                        openFile(targetFile, fp.fileName);
                     }
                 });
-
             } catch (Exception e) {
-                Log.e(TAG, "Failed downloading/decrypting media", e);
-                mainHandler.post(() -> Toast.makeText(ChatActivity.this,
-                        "Decryption failed: " + e.getMessage(), Toast.LENGTH_LONG).show());
+                mainHandler.post(() -> Toast.makeText(
+                        ChatActivity.this, "Decryption failed: " + e.getMessage(), Toast.LENGTH_LONG).show());
             }
         });
     }
@@ -456,7 +546,6 @@ public class ChatActivity extends AppCompatActivity implements WebSocketManager.
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             startActivity(Intent.createChooser(intent, "Open " + fileName));
         } catch (Exception e) {
-            Log.e(TAG, "Cannot open file", e);
             Toast.makeText(this, "No application found to open this file", Toast.LENGTH_SHORT).show();
         }
     }
@@ -464,6 +553,9 @@ public class ChatActivity extends AppCompatActivity implements WebSocketManager.
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        mainHandler.removeCallbacks(stopTypingRunnable);
         WebSocketManager.getInstance().unregisterMessageListener(this);
+        WebSocketManager.getInstance().unregisterTypingListener(this);
+        WebSocketManager.getInstance().unregisterStatusListener(this);
     }
 }

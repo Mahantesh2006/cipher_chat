@@ -2,6 +2,7 @@ package com.chat.realtime.config;
 
 import com.chat.realtime.service.RedisMessageSubscriber;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
@@ -44,6 +45,7 @@ public class RedisConfig {
     }
 
     @Bean
+    @ConditionalOnProperty(name = "cipherlab.redis.listener.enabled", havingValue = "true", matchIfMissing = true)
     public RedisMessageListenerContainer redisContainer(RedisConnectionFactory connectionFactory,
                                                         MessageListenerAdapter listenerAdapter,
                                                         ChannelTopic topic) {

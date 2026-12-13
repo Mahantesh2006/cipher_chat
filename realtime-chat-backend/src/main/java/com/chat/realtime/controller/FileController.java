@@ -33,27 +33,18 @@ public class FileController {
             @RequestParam("recipientId") Long recipientId,
             @RequestParam(value = "fileType", defaultValue = "FILE") String fileType,
             @RequestParam(value = "originalFileName", required = false) String originalFileName,
-            @RequestParam("senderEncryptedAesKey") String senderEncryptedAesKey,
-            @RequestParam("recipientEncryptedAesKey") String recipientEncryptedAesKey,
             Principal principal) {
 
-        if (principal == null) {
-            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Authentication required");
-        }
+        User uploader = requireUser(principal);
 
-        User uploader = userRepository.findByUsername(principal.getName())
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNAUTHORIZED, "User not found"));
-
-        log.info("File upload request from uploaderId={} (username={}) to recipientId={}",
-                uploader.getId(), principal.getName(), recipientId);
+        log.info("Encrypted file upload from uploaderId={} to recipientId={}",
+                uploader.getId(), recipientId);
 
         MediaFileDto result = fileService.uploadFile(
                 uploader.getId(),
                 recipientId,
                 fileType,
                 originalFileName,
-                senderEncryptedAesKey,
-                recipientEncryptedAesKey,
                 file
         );
 
@@ -64,30 +55,15 @@ public class FileController {
     public ResponseEntity<MediaFileDto> getMetadata(
             @PathVariable("id") UUID id,
             Principal principal) {
-
-        if (principal == null) {
-            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Authentication required");
-        }
-
-        User user = userRepository.findByUsername(principal.getName())
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNAUTHORIZED, "User not found"));
-
-        MediaFileDto metadata = fileService.getMediaMetadata(id, user.getId());
-        return ResponseEntity.ok(metadata);
+        User user = requireUser(principal);
+        return ResponseEntity.ok(fileService.getMediaMetadata(id, user.getId()));
     }
 
     @GetMapping("/{id}/download")
     public ResponseEntity<Resource> downloadCiphertext(
             @PathVariable("id") UUID id,
             Principal principal) {
-
-        if (principal == null) {
-            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Authentication required");
-        }
-
-        User user = userRepository.findByUsername(principal.getName())
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNAUTHORIZED, "User not found"));
-
+        User user = requireUser(principal);
         MediaFileDto metadata = fileService.getMediaMetadata(id, user.getId());
         Resource resource = fileService.loadFileResource(id, user.getId());
 
@@ -96,7 +72,14 @@ public class FileController {
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + id + ".enc\"")
                 .header("X-Original-Filename", metadata.getOriginalFileName())
                 .header("X-File-Type", metadata.getFileType())
-                .header("X-Encrypted-Key", metadata.getEncryptedAesKey())
                 .body(resource);
+    }
+
+    private User requireUser(Principal principal) {
+        if (principal == null) {
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Authentication required");
+        }
+        return userRepository.findByUsername(principal.getName())
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNAUTHORIZED, "User not found"));
     }
 }

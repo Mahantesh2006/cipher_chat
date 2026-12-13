@@ -12,6 +12,7 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.web.cors.CorsConfiguration;
+
 import java.util.List;
 
 @Configuration
@@ -40,18 +41,15 @@ public class SecurityConfig {
                 return corsConfiguration;
             }))
             .authorizeHttpRequests(auth -> auth
-                .requestMatchers("/api/auth/**").permitAll()
-                .requestMatchers("/api/messages/**").permitAll() // TODO: lock down after JWT rollout
-                .requestMatchers("/api/friends/**").permitAll()  // TODO: lock down after JWT rollout
-                .requestMatchers("/ws/**").permitAll()           // WebSocket upgrade handshake
-                .requestMatchers("/api/files/**").authenticated() // file upload/download - JWT required
+                .requestMatchers("/api/auth/register", "/api/auth/login", "/api/health").permitAll()
+                .requestMatchers("/ws/**").permitAll() // STOMP CONNECT/SUBSCRIBE/SEND are enforced in JwtChannelInterceptor
                 .anyRequest().authenticated()
             )
             .exceptionHandling(ex -> ex
                 .authenticationEntryPoint((request, response, authException) -> {
                     response.setStatus(jakarta.servlet.http.HttpServletResponse.SC_UNAUTHORIZED);
                     response.setContentType("application/json");
-                    response.getWriter().write("{\"error\": \"Unauthorized\", \"message\": \"" + authException.getMessage() + "\"}");
+                    response.getWriter().write("{\"error\": \"Unauthorized\"}");
                 })
             )
             .addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class);

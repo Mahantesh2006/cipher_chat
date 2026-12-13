@@ -13,6 +13,7 @@ import com.example.chatapp.api.ApiClient;
 import com.example.chatapp.api.ApiService;
 import com.example.chatapp.api.CryptoManager;
 import com.example.chatapp.api.SessionManager;
+import com.example.chatapp.api.WebSocketManager;
 import com.example.chatapp.databinding.ActivityMainBinding;
 import com.example.chatapp.models.User;
 import com.example.chatapp.ui.ChatActivity;
@@ -20,9 +21,9 @@ import com.example.chatapp.ui.FriendRequestsActivity;
 import com.example.chatapp.ui.LoginActivity;
 import com.example.chatapp.ui.SearchUsersActivity;
 import com.example.chatapp.ui.UserAdapter;
-import com.example.chatapp.api.WebSocketManager;
 
 import java.util.List;
+import java.util.Map;
 
 import retrofit2.Call;
 import retrofit2.Callback;
@@ -35,12 +36,9 @@ public class MainActivity extends AppCompatActivity {
     private SessionManager sessionManager;
     private CryptoManager cryptoManager;
     private UserAdapter userAdapter;
-    private final WebSocketManager.StatusListener statusListener = new WebSocketManager.StatusListener() {
-        @Override
-        public void onStatusUpdated(Long userId, String status) {
-            if (userAdapter != null) {
-                userAdapter.updateUserStatus(userId, status);
-            }
+    private final WebSocketManager.StatusListener statusListener = (userId, status) -> {
+        if (userAdapter != null) {
+            userAdapter.updateUserStatus(userId, status);
         }
     };
 
@@ -52,7 +50,7 @@ public class MainActivity extends AppCompatActivity {
 
         setSupportActionBar(binding.toolbar);
         if (getSupportActionBar() != null) {
-            getSupportActionBar().setTitle("Friends");
+            getSupportActionBar().setTitle("CipherLab Chat");
         }
 
         sessionManager = new SessionManager(this);
@@ -64,17 +62,33 @@ public class MainActivity extends AppCompatActivity {
         }
 
         apiService = ApiClient.getApiService(this);
-        cryptoManager = new CryptoManager(this); // Generate/load RSA keypair on launch
+        cryptoManager = new CryptoManager(this);
 
+        publishKeyBundleIfNeeded();
         setupRecyclerView();
         WebSocketManager.getInstance().registerStatusListener(statusListener);
         WebSocketManager.getInstance().connect(this);
     }
 
+    private void publishKeyBundleIfNeeded() {
+        apiService.uploadKeyBundle(cryptoManager.buildKeyBundleUploadPayload())
+                .enqueue(new Callback<Map<String, String>>() {
+                    @Override
+                    public void onResponse(Call<Map<String, String>> call, Response<Map<String, String>> response) {
+                        // Key bundle published
+                    }
+
+                    @Override
+                    public void onFailure(Call<Map<String, String>> call, Throwable t) {
+                        // Will retry on next resume
+                    }
+                });
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
-        fetchFriends(); // Refresh friends list whenever returning from another activity
+        fetchFriends();
         WebSocketManager.getInstance().connect(this);
     }
 
@@ -84,7 +98,6 @@ public class MainActivity extends AppCompatActivity {
             Intent intent = new Intent(MainActivity.this, ChatActivity.class);
             intent.putExtra("RECIPIENT_ID", String.valueOf(user.getId()));
             intent.putExtra("RECIPIENT_USERNAME", user.getUsername());
-            intent.putExtra("RECIPIENT_PUBLIC_KEY", user.getPublicKey());
             startActivity(intent);
         });
         binding.rvUsers.setAdapter(userAdapter);

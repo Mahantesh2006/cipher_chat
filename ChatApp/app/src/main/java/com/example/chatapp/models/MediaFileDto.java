@@ -7,7 +7,6 @@ public class MediaFileDto {
     private String originalFileName;
     private String fileType;
     private Long fileSizeBytes;
-    private String encryptedAesKey;
     private String createdAt;
 
     public String getId() { return id; }
@@ -27,9 +26,6 @@ public class MediaFileDto {
 
     public Long getFileSizeBytes() { return fileSizeBytes; }
     public void setFileSizeBytes(Long fileSizeBytes) { this.fileSizeBytes = fileSizeBytes; }
-
-    public String getEncryptedAesKey() { return encryptedAesKey; }
-    public void setEncryptedAesKey(String encryptedAesKey) { this.encryptedAesKey = encryptedAesKey; }
 
     public String getCreatedAt() { return createdAt; }
     public void setCreatedAt(String createdAt) { this.createdAt = createdAt; }

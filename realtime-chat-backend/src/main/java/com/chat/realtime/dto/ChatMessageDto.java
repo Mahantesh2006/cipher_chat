@@ -18,12 +18,12 @@ public class ChatMessageDto {
     private Long senderId;
     private Long recipientId;
     private String content;
-    private String senderContent;
     private ChatMessage.MessageStatus status;
     private ChatMessage.MessageType messageType;
     private UUID mediaFileId;
     private String fileName;
     private Long fileSize;
     private String clientMessageId;
+    private Long sentAtClientEpochMs;
     private LocalDateTime createdAt;
 }

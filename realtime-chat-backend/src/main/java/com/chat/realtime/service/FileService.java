@@ -33,8 +33,6 @@ public class FileService {
             Long recipientId,
             String fileType,
             String originalFileName,
-            String senderEncryptedAesKey,
-            String recipientEncryptedAesKey,
             MultipartFile file) {
 
         if (file == null || file.isEmpty()) {
@@ -52,19 +50,12 @@ public class FileService {
                     "Invalid fileType. Allowed values: IMAGE, FILE");
         }
 
-        if (senderEncryptedAesKey == null || senderEncryptedAesKey.trim().isEmpty() ||
-            recipientEncryptedAesKey == null || recipientEncryptedAesKey.trim().isEmpty()) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
-                    "Missing participant encrypted AES keys");
-        }
-
-        // Store ciphertext using bare UUID key without file extension (as per design for E2E files)
         String storageKey = UUID.randomUUID().toString();
 
         try (InputStream is = file.getInputStream()) {
             storageService.store(storageKey, is, file.getSize());
         } catch (Exception e) {
-            log.error("Failed to store file in storage", e);
+            log.error("Failed to store encrypted file", e);
             throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR,
                     "Failed to save file contents");
         }
@@ -72,12 +63,10 @@ public class FileService {
         MediaFile mediaFile = MediaFile.builder()
                 .uploaderId(uploaderId)
                 .recipientId(recipientId)
-                .originalFileName(originalFileName != null ? originalFileName : "file")
+                .originalFileName(originalFileName != null ? originalFileName : "encrypted.bin")
                 .fileType(normalizedFileType)
                 .fileSizeBytes(file.getSize())
                 .storageKey(storageKey)
-                .senderEncryptedAesKey(senderEncryptedAesKey)
-                .recipientEncryptedAesKey(recipientEncryptedAesKey)
                 .createdAt(LocalDateTime.now())
                 .build();
 
@@ -92,7 +81,6 @@ public class FileService {
                 .originalFileName(mediaFile.getOriginalFileName())
                 .fileType(mediaFile.getFileType())
                 .fileSizeBytes(mediaFile.getFileSizeBytes())
-                .encryptedAesKey(senderEncryptedAesKey)
                 .createdAt(mediaFile.getCreatedAt())
                 .build();
     }
@@ -101,11 +89,6 @@ public class FileService {
     public MediaFileDto getMediaMetadata(UUID mediaFileId, Long requestingUserId) {
         MediaFile mediaFile = getAuthorizedMediaFile(mediaFileId, requestingUserId);
 
-        // Select the encrypted key corresponding to the caller
-        String keyForUser = requestingUserId.equals(mediaFile.getUploaderId())
-                ? mediaFile.getSenderEncryptedAesKey()
-                : mediaFile.getRecipientEncryptedAesKey();
-
         return MediaFileDto.builder()
                 .id(mediaFile.getId())
                 .uploaderId(mediaFile.getUploaderId())
@@ -113,7 +96,6 @@ public class FileService {
                 .originalFileName(mediaFile.getOriginalFileName())
                 .fileType(mediaFile.getFileType())
                 .fileSizeBytes(mediaFile.getFileSizeBytes())
-                .encryptedAesKey(keyForUser)
                 .createdAt(mediaFile.getCreatedAt())
                 .build();
     }
