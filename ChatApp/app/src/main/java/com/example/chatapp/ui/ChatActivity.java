@@ -237,7 +237,7 @@ public class ChatActivity extends AppCompatActivity implements
     private void loadLocalHistory() {
         List<ChatMessage> history = cryptoManager.getMessageStore().getMessagesForPeer(recipientIdLong);
         for (ChatMessage m : history) {
-            if (!m.isText() && m.getLocalFilePath() == null && m.getContent() != null) {
+            if (!m.isText() && m.getContent() != null) {
                 try {
                     FilePayload fp = gson.fromJson(m.getContent(), FilePayload.class);
                     if (fp != null && fp.fileName != null) {

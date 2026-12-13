@@ -17,7 +17,9 @@
             android:layout_height="wrap_content"
             android:background="#1E293B"
             app:title="Safety Number"
-            app:titleTextColor="#FFFFFF" />
+            android:theme="@style/ThemeOverlay.Material3.Dark"
+            app:titleTextColor="#FFFFFF"
+            app:subtitleTextColor="#94A3B8" />
 
         <TextView
             android:id="@+id/tvPeerName"

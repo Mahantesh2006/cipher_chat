@@ -4,7 +4,7 @@ Use **two physical Android phones on different networks** (e.g., Phone A on Wi-F
 
 ## Pre-Flight
 - [ ] Backend deployed online with HTTPS/WSS, PostgreSQL, and Redis (`SPRING_PROFILES_ACTIVE=prod`).
-- [ ] `ApiClient.BASE_URL` points to your live HTTPS URL; `app-release.apk` (or `app-debug.apk`) installed on both phones.
+- [ ] `chatapp.baseUrl` in `ChatApp/gradle.properties` points to your live HTTPS URL; `app-debug.apk` installed on both phones.
 - [ ] Both phones are on **different networks** (Phone A: Wi-Fi, Phone B: Cellular).
 
 ## 1. Registration, Auth & Key Bundles
@@ -21,12 +21,14 @@ Use **two physical Android phones on different networks** (e.g., Phone A on Wi-F
 ## 3. Real-Time Messaging, Typing, Receipts & Latency
 - [ ] Start typing on Phone A -> confirm `"typing..."` appears in Phone B's toolbar.
 - [ ] Send message from Phone A -> confirm instant arrival on Phone B, **READ** receipt updates, and actual measured latency (`ms`) appears in toolbar subtitle.
+- [ ] With two new accounts, send the first message from both phones at the same moment -> confirm both arrive and the chat continues.
 - [ ] Send a long message (> 300 characters) to confirm the old 200-char RSA limit is gone.
 
 ## 4. Reconnects & Offline Delivery (No Loss, No Duplication)
 - [ ] Turn **Airplane Mode ON** on Phone B.
 - [ ] Send 3 messages from Phone A (`"Offline 1"`, `"Offline 2"`, `"Offline 3"`).
 - [ ] Turn **Airplane Mode OFF** on Phone B.
+- [ ] Send a message from Phone A in Airplane Mode, force-stop the app, reconnect and reopen -> confirm it is delivered.
 - [ ] Confirm WebSocket reconnects automatically, `/api/messages/sync` fetches all 3 messages in order, and **zero duplicates** appear.
 
 ## 5. Encrypted File & Image Sharing
@@ -36,8 +38,8 @@ Use **two physical Android phones on different networks** (e.g., Phone A on Wi-F
 ## 6. Staging Live Attack Lab (Separate Staging Deployment Only)
 - [ ] On staging (`SPRING_PROFILES_ACTIVE=attack-lab`), log into `/api/attack-lab/dashboard` with a test account.
 - [ ] Click **Read DB Messages** -> confirm `content` is only JSON ratchet ciphertext (`v`, `header`, `ciphertext`), never plaintext.
-- [ ] Click **Tamper Message** -> confirm recipient rejects tampered payload (AES-GCM tag/AAD failure).
-- [ ] Click **Replay Message** -> confirm recipient Double Ratchet rejects duplicate counter.
-- [ ] Click **Swap Public Key** -> confirm new session setup fails Ed25519 signature verification.
-- [ ] Click **Decrypt DB with Key** using a test key -> confirm at most 1 matching message decrypts (Forward Secrecy).
+- [ ] Put the recipient in Airplane Mode, send a message, click **Tamper Message** with its ID, then reconnect with the chat open -> confirm `[Rejected: message could not be authenticated]`. (Tampering with a message that was already delivered is rejected as a replay instead.)
+- [ ] Click **Replay Message** with the recipient's chat open -> confirm `[Rejected: replayed message]`.
+- [ ] Click **Swap Public Key** for a user, then send a first message to them from an account with no existing chat -> confirm the message shows `Not sent`. The honest key is restored when that user next connects.
+- [ ] Click **Decrypt DB with Key** with any random Base64 32-byte key -> confirm 0 messages decrypt. The app never exports real message keys; the case where one real key opens exactly one message is covered by `AttackLabTests`.
 - [ ] On **Production** (`prod`), confirm `/api/attack-lab/dashboard` returns `404 Not Found`.

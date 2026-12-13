@@ -1,5 +1,6 @@
 package com.chat.realtime.config;
 
+import jakarta.servlet.DispatcherType;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -41,6 +42,8 @@ public class SecurityConfig {
                 return corsConfiguration;
             }))
             .authorizeHttpRequests(auth -> auth
+                // Otherwise the internal forward to /error turns every 404 into a 401
+                .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
                 .requestMatchers("/api/auth/register", "/api/auth/login", "/api/health").permitAll()
                 .requestMatchers("/ws/**").permitAll() // STOMP CONNECT/SUBSCRIBE/SEND are enforced in JwtChannelInterceptor
                 .anyRequest().authenticated()

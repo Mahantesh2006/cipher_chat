@@ -162,6 +162,9 @@ public class ChatAdapter extends RecyclerView.Adapter<ChatAdapter.ChatViewHolder
                 llMessageContainer.setBackgroundResource(R.drawable.bg_msg_received);
             }
             llMessageContainer.setLayoutParams(params);
+            // Sent bubbles are light blue, so they need dark text
+            tvMessageContent.setTextColor(isSentByMe ? 0xFF0B1220 : 0xFFE2E8F0);
+            tvTime.setTextColor(isSentByMe ? 0xFF1E3A5F : 0xFF94A3B8);
 
             // Handle IMAGE messages
             if (message.isImage() && !message.isDecryptFailed()) {

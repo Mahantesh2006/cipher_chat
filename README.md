@@ -29,13 +29,28 @@ Enabled **only** when `SPRING_PROFILES_ACTIVE=attack-lab` (`com.chat.realtime.at
 - Swap Public Key: `POST /api/attack-lab/swap-key/{userId}`
 - Test Exported Session Key: `POST /api/attack-lab/test-session-key`
 
+## Reliability
+- Several sessions per contact, so both users can send the first message at once.
+- Decryption works on a copy of the session: a forged message cannot damage it or use up a one-time prekey.
+- Messages stay in an on-device outbox until the server acknowledges them, and the server ignores duplicates.
+- Keys, sessions and history are separate for each account on a shared phone.
+
 ## Environment Variables (Backend)
-- `DATABASE_URL` (e.g. `jdbc:postgresql://host:5432/chatdb`)
+- `DATABASE_URL` (`postgresql://user:pass@host:5432/chatdb` or `jdbc:postgresql://host:5432/chatdb`)
 - `DATABASE_USERNAME`
 - `DATABASE_PASSWORD`
 - `REDIS_URL` (e.g. `redis://host:6379`)
 - `JWT_SECRET` (random 32+ byte secret)
 - `SPRING_PROFILES_ACTIVE` (`prod` for production, `attack-lab` for staging)
+- `R2_ACCOUNT_ID`, `R2_ACCESS_KEY`, `R2_SECRET_KEY`, `R2_BUCKET` (optional; without them uploads go to local disk)
+
+## Deployment (Render)
+1. Push the repository, then create a Blueprint from `render.yaml`. All plans are set to `free`.
+2. Enter the R2 values when asked. Free web services lose local files on every restart.
+3. Use a **new, empty database**. Tables from the older RSA version are not compatible.
+4. Set `chatapp.baseUrl` in `ChatApp/gradle.properties` to the service URL and rebuild the app.
+
+Free Render databases expire 30 days after creation. The Attack Lab has its own file, `render.staging.yaml`, and needs a second workspace because each one allows a single free database.
 
 ## Build & Test Commands
 ### Backend
@@ -51,6 +66,12 @@ cd ChatApp
 ./gradlew testDebugUnitTest
 ./gradlew assembleDebug
 ```
+
+To use a backend on your own computer from an emulator:
+```bash
+./gradlew assembleDebug -Pchatapp.baseUrl=http://10.0.2.2:8080
+```
+Plain HTTP is allowed only in debug builds, and only for `10.0.2.2` and `localhost`.
 
 ## Documentation
 - [Threat Model & Honest Limitations](THREAT_MODEL.md)

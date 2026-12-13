@@ -12,8 +12,10 @@
         android:layout_width="match_parent"
         android:layout_height="?attr/actionBarSize"
         android:background="#1A1E29"
-        app:title="SecureChat"
-        app:titleTextColor="#E2E8F0" />
+        app:title="CipherLab Chat"
+        android:theme="@style/ThemeOverlay.Material3.Dark"
+        app:titleTextColor="#E2E8F0"
+        app:subtitleTextColor="#94A3B8" />
 
     <androidx.recyclerview.widget.RecyclerView
         android:id="@+id/rvMessages"
